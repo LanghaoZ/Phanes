@@ -43,6 +43,8 @@ internal sealed class TaskModule : Autofac.Module
         builder.RegisterType<ActorRegistry>().As<IActorRegistry>().SingleInstance();
         builder.RegisterType<KafkaTaskEventSource>().As<ITaskEventSource>().SingleInstance();
         builder.RegisterType<WatermarkManager>().As<IWatermarkManager>().SingleInstance();
+        builder.RegisterType<PartitionOwnership>().AsSelf().SingleInstance();
+        builder.RegisterInstance(InstanceIdentity.Create());
         builder.RegisterType<KafkaTaskEventPublisher>().As<ITaskEventPublisher>().SingleInstance();
         builder.RegisterType<TaskDispatcher>().As<ITaskDispatcher>().SingleInstance();
 

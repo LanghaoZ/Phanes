@@ -234,6 +234,8 @@ internal static class TestUtil
         WatermarkStuckSeconds = 0.05,
         ActorMailboxCapacity = mailbox,
         MaxChainDepth = maxChainDepth,
+        ClaimLeaseSeconds = 30,   // long: no renewal fires unless a test shortens it
+        ClaimRetrySeconds = 0.01,
     };
 
     public static WatermarkManager Watermark(WorkerOptions? worker = null)
@@ -300,6 +302,21 @@ internal sealed class FaultingStatusStore(IExecutionStatusStore inner) : IExecut
         return await inner.IsCompletedAsync(taskType, taskId, eventId, ct);
     }
 
+    public async Task<ClaimResult> TryClaimAsync(
+        string taskType, string taskId, string eventId, string owner, TimeSpan lease, CancellationToken ct = default)
+    {
+        await Task.Yield();
+        Check(nameof(TryClaimAsync), taskId, eventId);
+        return await inner.TryClaimAsync(taskType, taskId, eventId, owner, lease, ct);
+    }
+
+    public async Task ReleaseClaimAsync(string taskType, string taskId, string eventId, string owner, CancellationToken ct = default)
+    {
+        await Task.Yield();
+        Check(nameof(ReleaseClaimAsync), taskId, eventId);
+        await inner.ReleaseClaimAsync(taskType, taskId, eventId, owner, ct);
+    }
+
     public async Task<long> RecordExecutionAsync(string taskType, string taskId, string eventId, CancellationToken ct = default)
     {
         await Task.Yield();
@@ -330,4 +347,12 @@ internal sealed class FakeFatalHandler : IFatalErrorHandler
 {
     public ConcurrentQueue<(string Reason, Exception? Exception)> Failures { get; } = new();
     public void Fail(string reason, Exception? exception = null) => Failures.Enqueue((reason, exception));
+}
+
+/// <summary>A clock tests move by hand, for lease expiry in the in-memory store.</summary>
+internal sealed class ManualClock : TimeProvider
+{
+    private long _ticks = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero).UtcTicks;
+    public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref _ticks), TimeSpan.Zero);
+    public void Advance(TimeSpan by) => Interlocked.Add(ref _ticks, by.Ticks);
 }

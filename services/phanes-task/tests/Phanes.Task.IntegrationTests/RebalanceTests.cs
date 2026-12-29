@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Xunit.Abstractions;
 
 namespace IntegrationTests;
@@ -53,13 +54,18 @@ public sealed class RebalanceTests(ITestOutputHelper output) : IAsyncLifetime
         Assert.Empty(await ExecutedMoreThanOnceAsync(a, tasks));
     }
 
-    /// <summary>Graceful leave: one instance stops while it has events in flight.</summary>
+    /// <summary>
+    /// Graceful leave: one instance stops while it has events in flight. It
+    /// releases their leases, so the survivor runs them at once — the lease
+    /// here is longer than the test's patience.
+    /// </summary>
     [HostFact]
     public async Task Graceful_leave_hands_in_flight_tasks_to_the_survivor_without_running_any_twice()
     {
-        var a = await _bed.StartHostAsync("A");
+        void LeaseLongerThanTheTest(Dictionary<string, string> env) => env["PhanesTask__Worker__ClaimLeaseSeconds"] = "300";
+        var a = await _bed.StartHostAsync("A", LeaseLongerThanTheTest);
         var memberA = (await _bed.WaitForMembersAsync(1)).Keys.Single();
-        var b = await _bed.StartHostAsync("B");
+        var b = await _bed.StartHostAsync("B", LeaseLongerThanTheTest);
         var ownedByB = (await _bed.WaitForMembersAsync(2)).Single(m => m.Key != memberA).Value;
 
         var tasks = await SubmitSlowAsync(a, count: 12, milliseconds: 10000);
@@ -80,18 +86,17 @@ public sealed class RebalanceTests(ITestOutputHelper output) : IAsyncLifetime
 
     /// <summary>
     /// A partition moves while its events are executing: an instance joins
-    /// while the only other one has events in flight, and takes over partitions
-    /// with unfinished work on them.
+    /// while the only other one has events in flight, and takes over
+    /// partitions with unfinished work on them.
     ///
-    /// TODAY the old owner keeps executing those events and the new owner
-    /// executes them again: every in-flight task on a partition that moves
-    /// runs twice. This test asserts what must already hold — nothing is lost,
-    /// and tasks on partitions that did NOT move run once — and REPORTS the
-    /// number of duplicates. The lease hand-over (next PR) turns the report
-    /// into an assertion of zero.
+    /// The old owner keeps executing those events and keeps its leases on
+    /// them. The new owner reads them again, finds them held, waits, and
+    /// releases them once the old owner has written their end state. Nothing
+    /// runs twice. (Before the lease, every in-flight task on a moved
+    /// partition ran twice: 8 of 16 here.)
     /// </summary>
     [HostFact]
-    public async Task Instance_joining_while_tasks_are_in_flight_loses_nothing()
+    public async Task Instance_joining_while_tasks_are_in_flight_runs_nothing_twice()
     {
         var a = await _bed.StartHostAsync("A");
         var memberA = (await _bed.WaitForMembersAsync(1)).Keys.Single();
@@ -100,19 +105,134 @@ public sealed class RebalanceTests(ITestOutputHelper output) : IAsyncLifetime
         await HostBed.Eventually(async () => await InFlightAsync(a) == tasks.Count, "A has all tasks in flight");
 
         var b = await _bed.StartHostAsync("B");
-        var movedPartitions = (await _bed.WaitForMembersAsync(2)).Single(m => m.Key != memberA).Value;
-        var moved = TasksByPartition().Where(p => movedPartitions.Contains(p.Key)).SelectMany(p => p.Value).ToHashSet();
-        Assert.NotEmpty(moved); // otherwise no in-flight work changed owner
-        Assert.All(moved, id => Assert.Equal("processing", StatusOf(a, id).Result)); // ...and it was still unfinished when it did
+        var (movedPartitions, moved) = await MovedToAsync(memberA);
+        Assert.All(moved, id => Assert.Equal("processing", StatusOf(a, id).Result)); // still unfinished when they moved
         _bed.Note($"B joined; partitions [{string.Join(",", movedPartitions)}] moved with {moved.Count} task(s) in flight");
 
+        // B holds every moved event in flight — and executes none of them.
+        await HostBed.Eventually(async () => await InFlightAsync(b) == moved.Count, "B is waiting on every moved task");
+
         await _bed.WaitForStatusAsync(b, Slow, tasks, "completed", "all tasks completed");
-        await _bed.WaitForZeroLagAsync("all offsets committed");
+        await _bed.WaitForZeroLagAsync("all offsets committed, the moved partitions by B");
 
         var duplicated = await ExecutedMoreThanOnceAsync(b, tasks);
-        _bed.Note($"DUPLICATES: {duplicated.Count} of {tasks.Count} tasks were executed more than once " +
-                  $"({moved.Count} were in flight on partitions that moved)");
-        Assert.Subset(moved, duplicated.ToHashSet()); // tasks on partitions A kept are never run twice
+        _bed.Note($"DUPLICATES: {duplicated.Count} of {tasks.Count} ({moved.Count} were in flight on partitions that moved)");
+        Assert.Empty(duplicated);
+    }
+
+    // ------------------------------------------- crashes during the hand-over
+
+    /// <summary>
+    /// "A dies while B waits": nobody renews the lease, it expires, and B
+    /// executes the event.
+    /// </summary>
+    [HostFact]
+    public async Task Old_owner_killed_while_the_new_owner_waits_the_new_owner_executes_after_the_lease_expires()
+    {
+        const int slowSeconds = 15;
+        var a = await _bed.StartHostAsync("A");
+        var memberA = (await _bed.WaitForMembersAsync(1)).Keys.Single();
+        var tasks = await SubmitSlowAsync(a, count: 16, milliseconds: slowSeconds * 1000);
+        await _bed.WaitForStatusAsync(a, Slow, tasks, "processing", "all tasks executing on A");
+
+        var b = await _bed.StartHostAsync("B");
+        var (_, moved) = await MovedToAsync(memberA);
+        await HostBed.Eventually(async () => await InFlightAsync(b) == moved.Count, "B is waiting on every moved task");
+
+        // Let B wait a while: had it started executing when it got the events,
+        // it would now be 5 s into them.
+        await Task.Delay(TimeSpan.FromSeconds(5));
+        Assert.All(tasks, id => Assert.Equal("processing", StatusOf(b, id).Result));
+        a.Kill();
+        var killed = Stopwatch.StartNew();
+        _bed.Note($"A killed (SIGKILL) while B waited on {moved.Count} task(s)");
+
+        TimeSpan? firstMovedCompletion = null;
+        await HostBed.Eventually(async () =>
+        {
+            var done = 0;
+            foreach (var id in tasks)
+            {
+                if (await StatusOf(b, id) == "completed")
+                {
+                    done++;
+                    if (moved.Contains(id))
+                    {
+                        firstMovedCompletion ??= killed.Elapsed;
+                    }
+                }
+            }
+            return done == tasks.Count;
+        }, "every task completed on B");
+        _bed.Note($"first moved task completed {firstMovedCompletion!.Value.TotalSeconds:0.0}s after the kill");
+
+        // An execution takes 15 s and B's cannot have begun before the kill:
+        // A's leases were alive until then. An execution begun when B received
+        // the events would have finished within 10 s of the kill.
+        Assert.True(firstMovedCompletion > TimeSpan.FromSeconds(slowSeconds),
+            $"a moved task completed {firstMovedCompletion.Value.TotalSeconds:0.0}s after the kill: B did not wait for the lease");
+        await _bed.WaitForZeroLagAsync("all offsets committed by B");
+        Assert.Empty(await ExecutedMoreThanOnceAsync(b, tasks)); // A's runs never reached an outcome
+    }
+
+    /// <summary>
+    /// "B dies while waiting; A still running": the partitions go back to A,
+    /// which reads the events again behind its own running executions and
+    /// releases them when those finish.
+    /// </summary>
+    [HostFact]
+    public async Task New_owner_killed_while_waiting_the_old_owner_finishes_and_gets_the_partitions_back()
+    {
+        var a = await _bed.StartHostAsync("A");
+        var memberA = (await _bed.WaitForMembersAsync(1)).Keys.Single();
+        var tasks = await SubmitSlowAsync(a, count: 16, milliseconds: 15000);
+        await _bed.WaitForStatusAsync(a, Slow, tasks, "processing", "all tasks executing on A");
+
+        var b = await _bed.StartHostAsync("B");
+        var (_, moved) = await MovedToAsync(memberA);
+        await HostBed.Eventually(async () => await InFlightAsync(b) == moved.Count, "B is waiting on every moved task");
+
+        b.Kill();
+        _bed.Note($"B killed (SIGKILL) while waiting on {moved.Count} task(s)");
+
+        await _bed.WaitForMembersAsync(1); // session timeout, then everything is A's again
+        await _bed.WaitForStatusAsync(a, Slow, tasks, "completed", "all tasks completed on A");
+        await _bed.WaitForZeroLagAsync("all offsets committed by A, including the partitions that came back");
+        Assert.Empty(await ExecutedMoreThanOnceAsync(a, tasks));
+        Assert.DoesNotContain(await a.WatermarkAsync(), w => w.Stuck);
+    }
+
+    /// <summary>
+    /// "A already wrote the end state; B dies before committing": the next
+    /// owner reads the events once more and releases them at the loop's
+    /// replay guard, without executing.
+    /// </summary>
+    [HostFact]
+    public async Task End_state_written_but_never_committed_the_next_owner_releases_without_executing()
+    {
+        var a = await _bed.StartHostAsync("A");
+        var memberA = (await _bed.WaitForMembersAsync(1)).Keys.Single();
+        var tasks = await SubmitSlowAsync(a, count: 16, milliseconds: 10000);
+        await _bed.WaitForStatusAsync(a, Slow, tasks, "processing", "all tasks executing on A");
+
+        // B never commits on its own (its watermark tick is switched off, so
+        // GET /watermark on B shows nothing either): whatever it releases
+        // stays uncommitted.
+        var b = await _bed.StartHostAsync("B", env => env["PhanesTask__Worker__WatermarkCommitIntervalSeconds"] = "3600");
+        var (movedPartitions, moved) = await MovedToAsync(memberA);
+
+        await _bed.WaitForStatusAsync(a, Slow, tasks, "completed", "A finished everything, the moved tasks included");
+        await HostBed.Eventually(async () => await _bed.LagAsync() == moved.Count, "A committed its own partitions");
+        await Task.Delay(TimeSpan.FromSeconds(5)); // B has long seen the end states (it asks every second)
+        var committed = await _bed.CommittedAsync();
+        Assert.All(movedPartitions, p => Assert.Null(committed[p])); // finished, but never committed
+
+        b.Kill();
+        _bed.Note($"B killed (SIGKILL) with {moved.Count} finished event(s) uncommitted");
+
+        await _bed.WaitForMembersAsync(1);
+        await _bed.WaitForZeroLagAsync("A read the finished events again and released them");
+        Assert.Empty(await ExecutedMoreThanOnceAsync(a, tasks));
     }
 
     // ---------------------------------------------------------------- helpers
@@ -122,6 +242,15 @@ public sealed class RebalanceTests(ITestOutputHelper output) : IAsyncLifetime
         var ids = Enumerable.Range(0, count).Select(i => $"slow-{i:D2}").ToList();
         await Task.WhenAll(ids.Select(id => via.SubmitAsync(Slow, id, content: milliseconds.ToString())));
         return ids;
+    }
+
+    /// <summary>The partitions the second member took over from the first, and the tasks on them.</summary>
+    private async Task<(int[] Partitions, HashSet<string> Tasks)> MovedToAsync(string firstMember)
+    {
+        var partitions = (await _bed.WaitForMembersAsync(2)).Single(m => m.Key != firstMember).Value;
+        var tasks = TasksByPartition().Where(p => partitions.Contains(p.Key)).SelectMany(p => p.Value).ToHashSet();
+        Assert.NotEmpty(tasks); // otherwise no in-flight work changed owner and the test proves nothing
+        return (partitions, tasks);
     }
 
     private Dictionary<int, List<string>> TasksByPartition()

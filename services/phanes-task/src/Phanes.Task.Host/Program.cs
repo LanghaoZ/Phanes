@@ -2,6 +2,7 @@ using Autofac;
 using Autofac.Extensions.DependencyInjection;
 using Phanes.Task.Core.Configuration;
 using Phanes.Task.Core.Consumer;
+using Phanes.Task.Core.Hosting;
 using Phanes.Task.Core.Options;
 using Phanes.Task.Core.Registry;
 using Phanes.Task.Core.Status;
@@ -64,6 +65,8 @@ try
     // unreachable Redis throws here, before Kafka is touched and before the
     // HTTP port opens — not at the first event.
     root.Resolve<IExecutionStatusStore>();
+    Log.Information("Instance id {InstanceId}: the owner name on this process's event leases.",
+        root.Resolve<InstanceIdentity>().Id);
 
     root.Resolve<TaskTypeRegistry>()
         .ConfigureSharedContexts(descriptor =>

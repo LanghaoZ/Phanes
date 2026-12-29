@@ -33,6 +33,7 @@ public class FollowUpIdTests
         // state a crash at that point leaves behind.
         FaultingStatusStore store = null!;
         var first = new LoopHarness(status: status, taskType: Countdown, newTask: () => new CountdownTask(),
+            instance: "first-life", tune: w => w.ClaimLeaseSeconds = 0.3,
             wrapStore: inner => store = new FaultingStatusStore(inner));
         store.FailWhen = c => c is { Method: nameof(IExecutionStatusStore.TrySetAsync), Status: ExecutionStatus.Completed };
         await first.StartAsync();
@@ -45,9 +46,12 @@ public class FollowUpIdTests
         Assert.Equal(ExecutionStatus.Processing, await StatusOf(status, Countdown, "cd", "start"));
         Assert.Equal(-1, first.Position()); // not committed → Kafka redelivers "start"
 
-        // Second life. Kafka hands back "start", then the follow-up that was
-        // already in the topic. Whatever is published now comes back as well.
-        await using var second = new LoopHarness(status: status, taskType: Countdown, newTask: () => new CountdownTask());
+        // Second life: another process, so it first waits out the lease the
+        // first one left on "start". Kafka hands back "start", then the
+        // follow-up that was already in the topic. Whatever is published now
+        // comes back as well.
+        await using var second = new LoopHarness(status: status, taskType: Countdown, newTask: () => new CountdownTask(),
+            instance: "second-life");
         second.Publisher.OnPublished = evt => second.Source.Push(evt);
         await second.StartAsync();
         second.Source.Push(start);

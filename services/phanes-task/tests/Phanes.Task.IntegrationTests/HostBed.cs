@@ -17,6 +17,9 @@ internal sealed class HostBed : IAsyncDisposable
 {
     public static readonly TimeSpan Patience = TimeSpan.FromSeconds(90);
 
+    /// <summary>Lease the bed's hosts take on an executing event, unless a test overrides it.</summary>
+    public const int LeaseSeconds = 6;
+
     private readonly ITestOutputHelper _output;
     private readonly IAdminClient _admin;
     private readonly IConsumer<Ignore, byte[]> _reader;
@@ -65,6 +68,11 @@ internal sealed class HostBed : IAsyncDisposable
             ["PhanesTask__Kafka__ConsumerGroup"] = Group,
             // Failover after a hard kill in ~6 s instead of the 45 s default.
             ["PhanesTask__Kafka__SessionTimeoutMs"] = "6000",
+            // Lease on an executing event: as long as the session timeout, so
+            // a killed host's leases run out by the time its partitions reach
+            // somebody else. Renewed every 2 s; a waiting host asks every second.
+            ["PhanesTask__Worker__ClaimLeaseSeconds"] = LeaseSeconds.ToString(),
+            ["PhanesTask__Worker__ClaimRetrySeconds"] = "1",
             ["PhanesTask__Redis__ConnectionString"] = Infra.Redis,
             ["PhanesTask__Redis__KeyPrefix"] = Prefix,
         };

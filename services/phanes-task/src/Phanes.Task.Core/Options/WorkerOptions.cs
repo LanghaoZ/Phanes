@@ -12,6 +12,23 @@ public sealed class WorkerOptions
     /// <summary>Cross-task follow-up hops allowed before the actor refuses to emit.</summary>
     public int MaxChainDepth { get; set; } = 64;
 
+    /// <summary>
+    /// Lease on an event while it executes. The owner renews it every third of
+    /// this; if the owner dies, another instance may execute the event once the
+    /// lease has run out. So this is (a) how long a redelivered event waits
+    /// after a hard kill, and (b) how long a process may freeze before a second
+    /// instance takes its events and both run. Keep it at or below
+    /// Kafka:SessionTimeoutMs: then the lease of a dead instance has already
+    /// expired by the time its partitions reach another one.
+    /// </summary>
+    public double ClaimLeaseSeconds { get; set; } = 30;
+
+    /// <summary>
+    /// How often an actor asks again for an event that another instance is
+    /// executing (partition moved mid-execution).
+    /// </summary>
+    public double ClaimRetrySeconds { get; set; } = 2;
+
     /// <summary>How often the loop evaluates the watermark and stores advanced offsets.</summary>
     public double WatermarkCommitIntervalSeconds { get; set; } = 2;
 

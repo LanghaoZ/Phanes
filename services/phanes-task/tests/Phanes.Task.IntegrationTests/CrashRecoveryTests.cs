@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Xunit.Abstractions;
 
 namespace IntegrationTests;
@@ -28,11 +29,18 @@ public sealed class CrashRecoveryTests(ITestOutputHelper output) : IAsyncLifetim
     /// finished but before its offset was committed", in one crash: a slow
     /// event is executing (offset 0) and an echo behind it has finished
     /// (offset 1) when the process is killed with SIGKILL.
+    ///
+    /// The dead process leaves its lease on the slow event behind. The
+    /// restarted one is a different owner, so it waits until that lease has
+    /// run out before it executes the event again.
     /// </summary>
     [HostFact]
     public async Task Hard_kill_mid_execution_redelivers_the_unfinished_event_and_skips_the_finished_one()
     {
-        var first = await _bed.StartHostAsync("first");
+        // Lease 20 s, renewed every 6.7 s: at the kill at least 13.3 s of it are left.
+        const int leaseSeconds = 20;
+        void LongLease(Dictionary<string, string> env) => env["PhanesTask__Worker__ClaimLeaseSeconds"] = leaseSeconds.ToString();
+        var first = await _bed.StartHostAsync("first", LongLease);
         await first.SubmitAsync(Slow, "slow", content: "12000");
         await _bed.WaitForStatusAsync(first, Slow, ["slow"], "processing", "slow event is executing");
         await first.SubmitAsync(Echo, "echo");
@@ -47,11 +55,18 @@ public sealed class CrashRecoveryTests(ITestOutputHelper output) : IAsyncLifetim
         Assert.Null((await _bed.CommittedAsync())[0]); // the finished echo is NOT committed past the unfinished slow
 
         first.Kill();
+        var killed = Stopwatch.StartNew();
         _bed.Note("first killed (SIGKILL)");
         Assert.Null((await _bed.CommittedAsync())[0]);
 
-        var second = await _bed.StartHostAsync("second");
+        var second = await _bed.StartHostAsync("second", LongLease);
         await _bed.WaitForStatusAsync(second, Slow, ["slow"], "completed", "redelivered slow event completed");
+        _bed.Note($"redelivered slow event completed {killed.Elapsed.TotalSeconds:0.0}s after the kill");
+        // 12 s of execution that cannot have begun before the dead owner's
+        // lease ran out (>= 13.3 s after the kill). Without the wait it would
+        // be done some 15 s after the kill (start-up + 12 s).
+        Assert.True(killed.Elapsed > TimeSpan.FromSeconds(23),
+            $"the event was executed again before the dead owner's lease expired ({killed.Elapsed.TotalSeconds:0.0}s after the kill)");
         await _bed.WaitForZeroLagAsync("both offsets committed");
 
         Assert.Equal(1, (await second.EventsAsync(Slow, "slow")).Single().Executions); // the killed run never finished; the redelivery ran once
@@ -62,11 +77,16 @@ public sealed class CrashRecoveryTests(ITestOutputHelper output) : IAsyncLifetim
     /// <summary>
     /// "Graceful stop with events in flight": offsets 0-1 finished, 2-4
     /// executing, 5 finished behind them.
+    ///
+    /// The stopping process drops its leases, so the restarted one executes
+    /// the interrupted events without waiting. The lease here is longer than
+    /// the test's patience: a lease left behind would fail the test.
     /// </summary>
     [HostFact]
     public async Task Graceful_stop_commits_only_the_finished_prefix_and_the_rest_is_redelivered()
     {
-        var first = await _bed.StartHostAsync("first");
+        void LeaseLongerThanTheTest(Dictionary<string, string> env) => env["PhanesTask__Worker__ClaimLeaseSeconds"] = "300";
+        var first = await _bed.StartHostAsync("first", LeaseLongerThanTheTest);
         await first.SubmitAsync(Echo, "echo-0");
         await first.SubmitAsync(Echo, "echo-1");
         await _bed.WaitForStatusAsync(first, Echo, ["echo-0", "echo-1"], "completed", "leading echoes finished");
@@ -87,7 +107,7 @@ public sealed class CrashRecoveryTests(ITestOutputHelper output) : IAsyncLifetim
         // given a terminal status nor released.
         Assert.Equal(2, (await _bed.CommittedAsync())[0]);
 
-        var second = await _bed.StartHostAsync("second");
+        var second = await _bed.StartHostAsync("second", LeaseLongerThanTheTest);
         await _bed.WaitForStatusAsync(second, Slow, slow, "completed", "interrupted events redelivered and completed");
         await _bed.WaitForZeroLagAsync("everything committed");
         foreach (var id in slow)
