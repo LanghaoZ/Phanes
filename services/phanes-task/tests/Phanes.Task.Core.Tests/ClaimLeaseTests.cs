@@ -94,6 +94,13 @@ public class ClaimLeaseTests
 
         // A plain Processing write after the claim is the duplicate it always was.
         Assert.Equal(StatusWriteResult.Stale, await _store.TrySetAsync("t", "a", "e", ExecutionStatus.Processing));
+
+        // A record that is already Processing is left exactly as it is, by a claim and by a renewal.
+        await _store.TrySetAsync("t", "a", "e2", ExecutionStatus.Processing, "why");
+        var before = (await _store.GetEventsAsync("t", "a")).Single(r => r.EventId == "e2");
+        await _store.TryClaimAsync("t", "a", "e2", "a", Lease);
+        await _store.TryClaimAsync("t", "a", "e2", "a", Lease);
+        Assert.Equal(before, (await _store.GetEventsAsync("t", "a")).Single(r => r.EventId == "e2"));
     }
 
     [Fact]
