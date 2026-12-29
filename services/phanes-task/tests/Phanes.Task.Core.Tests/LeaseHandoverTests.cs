@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using Phanes.Task.Contracts;
 using Phanes.Task.Core.Status;
+using Phanes.Task.Sdk;
 using static CoreTests.TestUtil;
 
 namespace CoreTests;
@@ -300,6 +302,256 @@ public class LeaseHandoverTests
         Assert.Equal(["e0"], (await _redis.GetEventsAsync(Type, "task-1")).Select(r => r.EventId));
         Assert.Equal(ExecutionStatus.Killed, (await Record("e0")).Status);
         Assert.Equal(-1, a.Cursor());
+    }
+
+    // ------------------------------------- an end state written somewhere else
+
+    /// <summary>What instance A sent to the store, seen on the way in.</summary>
+    private ActorHarness Watched(string id, out ConcurrentQueue<FaultingStatusStore.Call> calls, double leaseSeconds = 0.3)
+    {
+        var seen = calls = new ConcurrentQueue<FaultingStatusStore.Call>();
+        return new ActorHarness(status: _redis, instance: id, tune: w => w.ClaimLeaseSeconds = leaseSeconds,
+            wrapStore: inner => new FaultingStatusStore(inner) { FailWhen = c => { seen.Enqueue(c); return false; } });
+    }
+
+    private static IEnumerable<FaultingStatusStore.Call> Writes(IEnumerable<FaultingStatusStore.Call> calls)
+        => calls.Where(c => c.Method == nameof(IExecutionStatusStore.TrySetAsync));
+
+    [Fact]
+    public async Task Kill_during_a_hand_over_reaches_the_execution_on_the_former_owner_through_the_lease()
+    {
+        // A executes e0 and renews its lease every 0.1 s. The execution only
+        // ends when it is cancelled, and says when.
+        var a = Watched("a", out var callsOfA);
+        var cancelledOnA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runningOnA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        a.Log.OnExecute = async (_, _, ct) =>
+        {
+            runningOnA.TrySetResult();
+            try
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelledOnA.TrySetResult();
+                throw;
+            }
+            return null;
+        };
+        var actorA = a.NewActor();
+        var runA = actorA.RunAsync(default);
+        await actorA.EnqueueAsync(Envelope("task-1", "e0"), default);
+        await runningOnA.Task.WaitAsync(Patience);
+
+        // The partition moves to B, which waits on A's lease.
+        a.Ownership.Changed(0);
+        var b = Instance("b");
+        var actorB = b.NewActor();
+        var runB = actorB.RunAsync(default);
+        await actorB.EnqueueAsync(Envelope("task-1", "e0"), default);
+        await Eventually(() => InFlight(b) == 1, "B is waiting");
+        await Task.Delay(250); // A renews a couple of times meanwhile: nothing happens to its execution
+        Assert.False(cancelledOnA.Task.IsCompleted);
+
+        // The KILL event goes to the partition's owner, B. A never sees it.
+        await _redis.MarkKilledAsync(Type, "task-1");
+        actorB.RequestKill();
+        await runB.WaitAsync(Patience);
+        Assert.Equal(0, b.Cursor());
+
+        // A's next renewal brings the news, and the execution is cancelled.
+        await cancelledOnA.Task.WaitAsync(Patience);
+        await Eventually(() => a.Log.MaxConcurrency == 1 && !a.Log.Executing, "A's execution has ended");
+
+        var record = await Record();
+        Assert.Equal((ExecutionStatus.Killed, 0L), (record.Status, record.Executions)); // B's end state; A's run is not counted
+        Assert.Equal("task killed before execution", record.Error);                      // written by B, while waiting
+        Assert.Empty(Writes(callsOfA).Where(c => c.Status != ExecutionStatus.Processing)); // A wrote no end state
+        Assert.Empty(a.Publisher.Published);
+        Assert.Equal(-1, a.Cursor());                                                    // and reported no offset
+        Assert.False(runA.IsCompleted); // A's actor was not killed: it has merely nothing left to do
+    }
+
+    [Fact]
+    public async Task Task_code_that_ignores_the_cancellation_ends_without_end_state_follow_ups_or_release()
+    {
+        var a = Watched("a", out var callsOfA);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        a.Log.OnExecute = async (exec, _, ct) =>
+        {
+            using var registration = ct.Register(() => cancelSeen.TrySetResult());
+            running.TrySetResult();
+            await finish.Task; // deaf to ct
+            var result = TaskResults.Ok(exec);
+            result.NextEvents.Add(TaskResults.Continue(exec, "next"));
+            return result;
+        };
+        var actor = a.NewActor();
+        _ = actor.RunAsync(default);
+        await actor.EnqueueAsync(Envelope("task-1", "e0"), default);
+        await running.Task.WaitAsync(Patience);
+
+        // Partition gone; its new owner ends the event (no kill marker here,
+        // so nothing but the answer to the renewal can stop the follow-up).
+        a.Ownership.Changed(0);
+        await _redis.TrySetAsync(Type, "task-1", "e0", ExecutionStatus.Failed, "decided elsewhere");
+        await cancelSeen.Task.WaitAsync(Patience);
+        finish.SetResult();
+        await Eventually(() => a.Log.EventIds.Contains("e0"), "the task code returned");
+        await Eventually(() => callsOfA.Any(c => c.Method == nameof(IExecutionStatusStore.RecordExecutionAsync)),
+            "the run that reached an outcome was counted");
+        await Task.Delay(150);
+
+        var record = await Record();
+        Assert.Equal((ExecutionStatus.Failed, "decided elsewhere", 1L), (record.Status, record.Error, record.Executions));
+        Assert.Empty(Writes(callsOfA).Where(c => c.Status != ExecutionStatus.Processing));
+        Assert.Empty(a.Publisher.Published);
+        Assert.Equal(-1, a.Cursor());
+    }
+
+    [Fact]
+    public async Task An_end_state_written_elsewhere_releases_the_offset_when_the_partition_is_still_this_instances()
+    {
+        // B took e0 over (A's lease had run out) and executes it; A was only
+        // slow, and finishes first. B owns the partition: nobody else will
+        // ever release this offset.
+        var b = Watched("b", out var callsOfB);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        b.Log.OnExecute = async (_, _, ct) =>
+        {
+            using var registration = ct.Register(() => cancelled.TrySetResult());
+            running.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return null;
+        };
+        var actor = b.NewActor();
+        _ = actor.RunAsync(default);
+        await actor.EnqueueAsync(Envelope("task-1", "e0", offset: 0), default);
+        await actor.EnqueueAsync(Envelope("task-1", "e1", offset: 1), default);
+        await running.Task.WaitAsync(Patience);
+
+        await _redis.TrySetAsync(Type, "task-1", "e0", ExecutionStatus.Completed, completionReason: "by a");
+        await cancelled.Task.WaitAsync(Patience);
+        b.Log.OnExecute = null;
+
+        await Eventually(() => b.Cursor() == 1, "e0 released, then e1 executed and released");
+        var e0 = await Record("e0");
+        Assert.Equal((ExecutionStatus.Completed, "by a", 0L), (e0.Status, e0.CompletionReason, e0.Executions));
+        Assert.Equal(["e1"], b.Log.EventIds); // the actor carries on with the task's next event
+        Assert.DoesNotContain(Writes(callsOfB), c => c.EventId == "e0" && c.Status != ExecutionStatus.Processing);
+    }
+
+    [Fact]
+    public async Task An_end_state_written_elsewhere_while_follow_ups_are_being_published_still_releases_the_offset()
+    {
+        // As above, but the execution on B has returned and B is stuck
+        // publishing its follow-up when A's end state arrives.
+        var b = Watched("b", out var callsOfB);
+        var publishing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        b.Publisher.Hold = _ =>
+        {
+            publishing.TrySetResult();
+            return Task.Delay(Timeout.Infinite);
+        };
+        b.Log.OnExecute = (exec, _, _) =>
+        {
+            var result = TaskResults.Ok(exec);
+            result.NextEvents.Add(TaskResults.Continue(exec, "next"));
+            return Task.FromResult<TaskResult?>(result);
+        };
+        var actor = b.NewActor();
+        _ = actor.RunAsync(default);
+        await actor.EnqueueAsync(Envelope("task-1", "e0"), default);
+        await publishing.Task.WaitAsync(Patience);
+
+        await _redis.TrySetAsync(Type, "task-1", "e0", ExecutionStatus.Completed, completionReason: "by a");
+
+        await Eventually(() => b.Cursor() == 0, "B released the offset");
+        var record = await Record();
+        Assert.Equal((ExecutionStatus.Completed, "by a"), (record.Status, record.CompletionReason));
+        Assert.Empty(b.Publisher.Published);
+        Assert.DoesNotContain(Writes(callsOfB), c => c.Status != ExecutionStatus.Processing);
+    }
+
+    [Fact]
+    public async Task A_renewal_that_meets_the_actors_own_end_state_cancels_nothing()
+    {
+        // Force the race: A's end state is in the store, the actor has not yet
+        // returned from writing it, and a renewal asks in exactly that window.
+        var ownEndStateSeenByRenewal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var a = new ActorHarness(status: _redis, instance: "a", tune: w => w.ClaimLeaseSeconds = 0.3,
+            wrapStore: inner => new RenewalInsideTheWrite(inner, ownEndStateSeenByRenewal));
+        var tokenCancelled = false;
+        a.Log.OnExecute = (exec, evt, ct) =>
+        {
+            if (evt.EventId == "e0")
+            {
+                // Outlives the execution, as a registration made by task code would.
+                ct.Register(() => tokenCancelled = true);
+            }
+            return Task.FromResult<TaskResult?>(null);
+        };
+        var actor = a.NewActor();
+        _ = actor.RunAsync(default);
+        await actor.EnqueueAsync(Envelope("task-1", "e0", offset: 0), default);
+        await actor.EnqueueAsync(Envelope("task-1", "e1", offset: 1), default);
+
+        await ownEndStateSeenByRenewal.Task.WaitAsync(Patience); // the race did happen
+        await Eventually(() => a.Cursor() == 1, "both events completed and released");
+
+        Assert.False(tokenCancelled, "the execution's token was cancelled over the actor's own end state");
+        Assert.Equal(["e0", "e1"], a.Log.EventIds);
+        Assert.All(await _redis.GetEventsAsync(Type, "task-1"),
+            r => Assert.Equal((ExecutionStatus.Completed, 1L), (r.Status, r.Executions)));
+    }
+
+    /// <summary>
+    /// Holds the actor inside its end-state write for e0 — after the write has
+    /// reached the store — until a lease renewal has been answered "already
+    /// has an end state", and a little longer so the renewal can act on it.
+    /// </summary>
+    private sealed class RenewalInsideTheWrite(IExecutionStatusStore inner, TaskCompletionSource seen) : IExecutionStatusStore
+    {
+        public async Task<StatusWriteResult> TrySetAsync(
+            string taskType, string taskId, string eventId, ExecutionStatus status,
+            string? error = null, string? completionReason = null, CancellationToken ct = default)
+        {
+            var result = await inner.TrySetAsync(taskType, taskId, eventId, status, error, completionReason, ct);
+            if (eventId == "e0" && status == ExecutionStatus.Completed)
+            {
+                await seen.Task.WaitAsync(Patience);
+                await Task.Delay(100);
+            }
+            return result;
+        }
+
+        public async Task<ClaimResult> TryClaimAsync(
+            string taskType, string taskId, string eventId, string owner, TimeSpan lease, CancellationToken ct = default)
+        {
+            var result = await inner.TryClaimAsync(taskType, taskId, eventId, owner, lease, ct);
+            if (eventId == "e0" && result == ClaimResult.AlreadyTerminal)
+            {
+                seen.TrySetResult();
+            }
+            return result;
+        }
+
+        public Task<bool> IsCompletedAsync(string taskType, string taskId, string eventId, CancellationToken ct = default)
+            => inner.IsCompletedAsync(taskType, taskId, eventId, ct);
+        public Task ReleaseClaimAsync(string taskType, string taskId, string eventId, string owner, CancellationToken ct = default)
+            => inner.ReleaseClaimAsync(taskType, taskId, eventId, owner, ct);
+        public Task<long> RecordExecutionAsync(string taskType, string taskId, string eventId, CancellationToken ct = default)
+            => inner.RecordExecutionAsync(taskType, taskId, eventId, ct);
+        public Task MarkKilledAsync(string taskType, string taskId, CancellationToken ct = default)
+            => inner.MarkKilledAsync(taskType, taskId, ct);
+        public Task<bool> IsKilledAsync(string taskType, string taskId, CancellationToken ct = default)
+            => inner.IsKilledAsync(taskType, taskId, ct);
+        public Task<IReadOnlyList<EventStatusRecord>> GetEventsAsync(string taskType, string taskId, CancellationToken ct = default)
+            => inner.GetEventsAsync(taskType, taskId, ct);
     }
 
     // ------------------------------------------------------------ store failure

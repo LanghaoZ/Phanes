@@ -17,7 +17,9 @@ public sealed class WorkerOptions
     /// this; if the owner dies, another instance may execute the event once the
     /// lease has run out. So this is (a) how long a redelivered event waits
     /// after a hard kill, and (b) how long a process may freeze before a second
-    /// instance takes its events and both run. Keep it at or below
+    /// instance takes its events and both run. A third of it is also the most
+    /// a kill takes to reach an execution whose partition has moved to another
+    /// instance (the renewal brings the news). Keep it at or below
     /// Kafka:SessionTimeoutMs: then the lease of a dead instance has already
     /// expired by the time its partitions reach another one.
     /// </summary>

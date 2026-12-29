@@ -235,6 +235,67 @@ public sealed class RebalanceTests(ITestOutputHelper output) : IAsyncLifetime
         Assert.Empty(await ExecutedMoreThanOnceAsync(a, tasks));
     }
 
+    // ------------------------------------------------ kill during a hand-over
+
+    /// <summary>
+    /// "Kill during a hand-over": the KILL event goes to the partition's new
+    /// owner, B, while the execution it is aimed at runs on A, which no longer
+    /// reads that partition. B records Killed; A learns of it when it next
+    /// renews its lease, and cancels the execution.
+    ///
+    /// That A's execution really stopped — and was not merely run to the end
+    /// with its result thrown away — shows in the execution counter: a run
+    /// that reaches its natural end is counted, even when its end state loses.
+    /// </summary>
+    [HostFact]
+    public async Task Kill_during_a_hand_over_stops_the_execution_on_the_former_owner()
+    {
+        const int slowSeconds = 40;
+        var a = await _bed.StartHostAsync("A");
+        var memberA = (await _bed.WaitForMembersAsync(1)).Keys.Single();
+        var submitted = Stopwatch.StartNew();
+        var tasks = await SubmitSlowAsync(a, count: 16, milliseconds: slowSeconds * 1000);
+        await _bed.WaitForStatusAsync(a, Slow, tasks, "processing", "all tasks executing on A");
+        await HostBed.Eventually(async () => await InFlightAsync(a) == tasks.Count, "A has all tasks in flight");
+
+        var b = await _bed.StartHostAsync("B");
+        var (movedPartitions, moved) = await MovedToAsync(memberA);
+        await HostBed.Eventually(async () => await InFlightAsync(b) == moved.Count, "B is waiting on every moved task");
+        Assert.All(moved, id => Assert.Equal("processing", StatusOf(b, id).Result)); // still running, on A
+
+        // Kill every task that changed owner. Their KILL events land on the
+        // moved partitions, so it is B that handles them.
+        foreach (var id in moved)
+        {
+            await b.KillTaskAsync(Slow, id);
+        }
+        var killedAt = submitted.Elapsed;
+        await _bed.WaitForStatusAsync(b, Slow, moved, "killed", "B recorded the kills");
+        _bed.Note($"{moved.Count} task(s) on partitions [{string.Join(",", movedPartitions)}] killed " +
+                  $"{killedAt.TotalSeconds:0.0}s into their {slowSeconds}s executions on A");
+        Assert.True(submitted.Elapsed < TimeSpan.FromSeconds(slowSeconds - 10),
+            "the kills came too late to tell a cancelled execution from a finished one");
+
+        // Everything else runs to its end on A. By then the killed executions
+        // would have ended too, had they been left running.
+        var untouched = tasks.Except(moved).ToList();
+        await _bed.WaitForStatusAsync(a, Slow, untouched, "completed", "the other tasks completed on A");
+        await Task.Delay(TimeSpan.FromSeconds(5));
+        Assert.True(submitted.Elapsed > TimeSpan.FromSeconds(slowSeconds + 3));
+
+        foreach (var id in moved)
+        {
+            var record = (await a.EventsAsync(Slow, id)).Single();
+            Assert.Equal("killed", record.Status);
+            Assert.True(record.Executions == 0,
+                $"{id}: its execution on A ran to the end ({record.Executions} counted) although the task was killed {killedAt.TotalSeconds:0.0}s in");
+        }
+        await _bed.WaitForZeroLagAsync("all offsets committed, the KILL events included");
+        Assert.Empty(await ExecutedMoreThanOnceAsync(a, untouched));
+        Assert.DoesNotContain(await a.WatermarkAsync(), w => w.Stuck);
+        Assert.DoesNotContain(await b.WatermarkAsync(), w => w.Stuck);
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private static async Task<List<string>> SubmitSlowAsync(HostProcess via, int count, int milliseconds)

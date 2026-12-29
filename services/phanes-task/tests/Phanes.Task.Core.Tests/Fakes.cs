@@ -28,6 +28,7 @@ internal sealed class ExecutionLog
     public Func<FakeTask, bool> Finished { get; set; } = _ => false;
 
     public IEnumerable<string> EventIds => Executed.Select(e => e.EventId);
+    public bool Executing => Volatile.Read(ref _inFlight) > 0;
 
     internal void Enter() => MaxConcurrency = Math.Max(MaxConcurrency, Interlocked.Increment(ref _inFlight));
     internal void Exit() => Interlocked.Decrement(ref _inFlight);
@@ -131,9 +132,23 @@ internal sealed class FakePublisher : ITaskEventPublisher
         {
             throw failure;
         }
+        if (Hold is not null)
+        {
+            return Held(evt, ct);
+        }
         Published.Enqueue(evt);
         OnPublished?.Invoke(evt);
         return Task.CompletedTask;
+    }
+
+    /// <summary>A publish that does not get through until this completes (or the caller gives up).</summary>
+    public Func<TaskEvent, Task>? Hold { get; set; }
+
+    private async Task Held(TaskEvent evt, CancellationToken ct)
+    {
+        await Hold!(evt).WaitAsync(ct);
+        Published.Enqueue(evt);
+        OnPublished?.Invoke(evt);
     }
 }
 
