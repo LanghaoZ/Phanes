@@ -18,7 +18,7 @@ public class ActorRegistryTests
         _registry = new ActorRegistry(
             new FakeTypeRegistry("type.a", "type.b"),
             _scopes,
-            new InMemoryExecutionStatusStore(),
+            Guard(new InMemoryExecutionStatusStore()),
             new TaskDispatcher(new FakePublisher(), Options(), NullLogger<TaskDispatcher>.Instance),
             Watermark(),
             Options(worker: FastWorker()),

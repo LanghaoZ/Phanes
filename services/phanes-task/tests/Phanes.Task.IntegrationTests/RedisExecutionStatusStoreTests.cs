@@ -120,6 +120,46 @@ public sealed class RedisExecutionStatusStoreTests : IDisposable
         Assert.Equal(attempts[winner].Error, record.Error);
     }
 
+    // ------------------------------------------------------ execution count
+
+    [RedisFact]
+    public async Task Executions_are_counted_atomically_across_connections_and_survive_the_status_cas()
+    {
+        await _store.TrySetAsync("t", "a", "e", ExecutionStatus.Processing);
+
+        // Two instances that both ran the event to the end (a duplicate execution).
+        using var other = ConnectionMultiplexer.Connect(Infra.Redis);
+        var stores = new[] { _store, NewStore(other) };
+        var counts = await Task.WhenAll(Enumerable.Range(0, 40).Select(i => stores[i % 2].RecordExecutionAsync("t", "a", "e")));
+        Assert.Equal(Enumerable.Range(1, 40).Select(i => (long)i), counts.Order());
+
+        Assert.Equal(StatusWriteResult.Applied, await _store.TrySetAsync("t", "a", "e", ExecutionStatus.Completed, null, "first"));
+        Assert.Equal(StatusWriteResult.AlreadyTerminal, await _store.TrySetAsync("t", "a", "e", ExecutionStatus.Completed, null, "second"));
+
+        var record = (await _store.GetEventsAsync("t", "a")).Single();
+        Assert.Equal(40, record.Executions);          // the terminal write did not reset it
+        Assert.Equal(ExecutionStatus.Completed, record.Status);
+        Assert.Equal("first", record.CompletionReason);
+        Assert.Equal(41, await _store.RecordExecutionAsync("t", "a", "e")); // and still counts after terminal
+    }
+
+    [RedisFact]
+    public async Task Counting_an_execution_keeps_the_status_and_renews_the_expiry()
+    {
+        var db = _redis.GetDatabase();
+        var key = $"{_prefix}:t:a:ev:e";
+        await _store.TrySetAsync("t", "a", "e", ExecutionStatus.Processing, "why");
+        await db.KeyExpireAsync(key, TimeSpan.FromSeconds(30));
+
+        await _store.RecordExecutionAsync("t", "a", "e");
+
+        var record = (await _store.GetEventsAsync("t", "a")).Single();
+        Assert.Equal((ExecutionStatus.Processing, "why", 1L), (record.Status, record.Error, record.Executions));
+        Assert.False(await _store.IsCompletedAsync("t", "a", "e"));
+        Assert.InRange((await db.KeyTimeToLiveAsync(key))!.Value,
+            TimeSpan.FromSeconds(TtlSeconds - 60), TimeSpan.FromSeconds(TtlSeconds));
+    }
+
     // ------------------------------------------------- parity with the fake
 
     /// <summary>
@@ -144,6 +184,13 @@ public sealed class RedisExecutionStatusStoreTests : IDisposable
             var expected = await memory.TrySetAsync("t", taskId, eventId, status, error, reason);
             var actual = await _store.TrySetAsync("t", taskId, eventId, status, error, reason);
             Assert.True(expected == actual, $"op {i}: {taskId}/{eventId} → {status}: memory={expected} redis={actual}");
+
+            if (random.Next(4) == 0)
+            {
+                Assert.Equal(
+                    await memory.RecordExecutionAsync("t", taskId, eventId),
+                    await _store.RecordExecutionAsync("t", taskId, eventId));
+            }
         }
 
         for (var t = 0; t < 3; t++)
@@ -158,9 +205,9 @@ public sealed class RedisExecutionStatusStoreTests : IDisposable
             }
         }
 
-        static List<(string, ExecutionStatus, string?, string?)> Shape(IReadOnlyList<EventStatusRecord> records)
+        static List<(string, ExecutionStatus, string?, string?, long)> Shape(IReadOnlyList<EventStatusRecord> records)
             => records.OrderBy(r => r.EventId, StringComparer.Ordinal)
-                .Select(r => (r.EventId, r.Status, r.Error, r.CompletionReason)).ToList();
+                .Select(r => (r.EventId, r.Status, r.Error, r.CompletionReason, r.Executions)).ToList();
     }
 
     // --------------------------------------------------- kill marker, reads

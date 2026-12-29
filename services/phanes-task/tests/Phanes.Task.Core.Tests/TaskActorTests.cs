@@ -238,6 +238,43 @@ public class TaskActorTests
         Assert.Equal(-1, h.Cursor()); // nothing released → Kafka redelivers
     }
 
+    [Fact]
+    public async Task Counts_one_execution_per_run_that_reached_an_outcome_and_none_for_skipped_or_interrupted_ones()
+    {
+        var h = new Harness();
+        await h.Status.TrySetAsync(Type, "task-1", "dup", ExecutionStatus.Completed);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Log.OnExecute = async (exec, evt, ct) =>
+        {
+            switch (evt.EventId)
+            {
+                case "throw": throw new InvalidOperationException("boom");
+                case "notok": return TaskResults.Fail(exec, "nope");
+                case "interrupted": started.TrySetResult(); await Task.Delay(Timeout.Infinite, ct); return null;
+                default: return null;
+            }
+        };
+        var actor = h.NewActor();
+        using var cts = new CancellationTokenSource();
+        var run = actor.RunAsync(cts.Token);
+
+        var offset = 0;
+        foreach (var id in new[] { "ok", "throw", "notok", "dup", "interrupted" })
+        {
+            await actor.EnqueueAsync(Envelope("task-1", id, offset++), default);
+        }
+        await started.Task.WaitAsync(Patience);
+        cts.Cancel(); // shutdown while "interrupted" is executing
+        await run.WaitAsync(Patience);
+
+        var executions = (await h.Status.GetEventsAsync(Type, "task-1")).ToDictionary(r => r.EventId, r => r.Executions);
+        Assert.Equal(1, executions["ok"]);
+        Assert.Equal(1, executions["throw"]);
+        Assert.Equal(1, executions["notok"]);
+        Assert.Equal(0, executions["dup"]);          // already terminal: skipped, not run
+        Assert.Equal(0, executions["interrupted"]);  // cancelled mid-run: will be redelivered and counted then
+    }
+
     // ------------------------------------------------------------ continuation
 
     [Fact]

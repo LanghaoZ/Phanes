@@ -84,6 +84,7 @@ internal static class TaskApi
                     status = e.Status.Wire(),
                     error = e.Error,
                     completion_reason = e.CompletionReason,
+                    executions = e.Executions,
                     updated_at = e.UpdatedAt,
                 }),
             });

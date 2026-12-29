@@ -22,6 +22,7 @@ internal sealed class LoopHarness : IAsyncDisposable
     public FakeEventSource Source { get; } = new();
     public InMemoryExecutionStatusStore Status { get; } = new();
     public FakePublisher Publisher { get; } = new();
+    public FakeFatalHandler Fatal { get; } = new();
     public WatermarkManager Watermark { get; }
     public FakeScopeFactory Scopes { get; }
     public ActorRegistry Registry { get; }
@@ -30,7 +31,7 @@ internal sealed class LoopHarness : IAsyncDisposable
     public LoopHarness(IActorRegistry? registryOverride = null, Func<IExecutionStatusStore, IExecutionStatusStore>? wrapStore = null)
     {
         var options = Options(worker: FastWorker());
-        var store = wrapStore?.Invoke(Status) ?? Status;
+        var store = Guard(wrapStore?.Invoke(Status) ?? Status, Fatal);
         Watermark = new WatermarkManager(options, NullLogger<WatermarkManager>.Instance);
         Scopes = new FakeScopeFactory(Log, Type);
         Registry = new ActorRegistry(new FakeTypeRegistry(Type), Scopes, store,
@@ -58,6 +59,7 @@ internal sealed class ActorHarness
     public ExecutionLog Log { get; } = new();
     public InMemoryExecutionStatusStore Status { get; } = new();
     public FakePublisher Publisher { get; } = new();
+    public FakeFatalHandler Fatal { get; } = new();
     public WatermarkManager Watermark { get; } = TestUtil.Watermark();
     public TaskDispatcher Dispatcher { get; }
     public FakeScopeFactory Scopes { get; }
@@ -68,7 +70,7 @@ internal sealed class ActorHarness
     {
         Dispatcher = new TaskDispatcher(Publisher, Options(), NullLogger<TaskDispatcher>.Instance);
         Scopes = new FakeScopeFactory(Log, Type);
-        Services = new ActorServices(wrapStore?.Invoke(Status) ?? Status, Dispatcher, Watermark,
+        Services = new ActorServices(Guard(wrapStore?.Invoke(Status) ?? Status, Fatal), Dispatcher, Watermark,
             Options(worker: FastWorker(idleSeconds, mailbox, maxChainDepth)));
     }
 

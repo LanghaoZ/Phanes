@@ -28,6 +28,11 @@ using System.Threading.Tasks;
 ///
 /// Offsets are committed by the watermark: only the contiguous prefix of
 /// completed offsets is stored → at-least-once.
+///
+/// Status store failures: every store call goes through StatusStoreGuard. If
+/// the store stays down the guard stops the host and throws; the loop then
+/// exits WITHOUT releasing the message it was handling. No check is skipped
+/// and no offset is released on the strength of a status that was not written.
 /// </summary>
 public sealed class TaskLoop : BackgroundService
 {
@@ -36,7 +41,7 @@ public sealed class TaskLoop : BackgroundService
     private readonly ITaskEventSource _source;
     private readonly IActorRegistry _actors;
     private readonly IWatermarkManager _watermark;
-    private readonly IExecutionStatusStore _status;
+    private readonly StatusStoreGuard _status;
     private readonly ILogger<TaskLoop> _logger;
     private readonly IOptionsMonitor<TaskOptions> _options;
 
@@ -47,7 +52,7 @@ public sealed class TaskLoop : BackgroundService
         ITaskEventSource source,
         IActorRegistry actors,
         IWatermarkManager watermark,
-        IExecutionStatusStore status,
+        StatusStoreGuard status,
         ILogger<TaskLoop> logger)
     {
         _source = source;
@@ -106,6 +111,13 @@ public sealed class TaskLoop : BackgroundService
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // graceful shutdown
+        }
+        catch (StatusStoreUnavailableException ex)
+        {
+            // The guard already asked the host to stop. The message in hand
+            // was not released, so its offset is not committed below and
+            // Kafka redelivers it after restart.
+            _logger.LogCritical(ex, "Task loop stopping: status store unavailable.");
         }
         catch (Exception ex)
         {
@@ -189,40 +201,19 @@ public sealed class TaskLoop : BackgroundService
         _logger.LogInformation(
             "Kill received. task_type={TaskType} task_id={TaskId} kill_event_id={EventId}",
             kill.TaskType, kill.TaskId, kill.EventId);
-        try
-        {
-            Await(_status.MarkKilledAsync(kill.TaskType, kill.TaskId));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Kill: failed to persist kill marker. task_id={TaskId}", kill.TaskId);
-        }
+        // Marker first: if it cannot be persisted the guard throws, the KILL
+        // event stays unreleased and is redelivered, so the kill is not lost.
+        Await(_status.MarkKilledAsync(kill.TaskType, kill.TaskId));
         _actors.TryGetRunning(kill.TaskId, kill.TaskType)?.RequestKill();
     }
 
     private bool IsKilled(string taskType, string taskId, CancellationToken ct)
-    {
-        try
-        {
-            return Await(_status.IsKilledAsync(taskType, taskId, ct));
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogWarning(ex, "Kill check failed; proceeding as not killed.");
-            return false;
-        }
-    }
+        => Await(_status.IsKilledAsync(taskType, taskId, ct));
 
+    /// <summary>Terminal status first, then the release — never the release alone.</summary>
     private void Skip(ConsumedMessage message, TaskEvent evt, ExecutionStatus status, string reason, CancellationToken ct)
     {
-        try
-        {
-            Await(_status.TrySetAsync(evt.TaskType, evt.TaskId, evt.EventId, status, reason, ct: ct));
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogWarning(ex, "Failed to record skip status.");
-        }
+        Await(_status.TrySetAsync(evt.TaskType, evt.TaskId, evt.EventId, status, reason, ct: ct));
         _watermark.NotifyCompletion(message.Partition, message.Offset);
     }
 

@@ -8,7 +8,7 @@ using System.Threading.Tasks;
 
 /// <summary>
 /// Redis-backed status store.
-///   {prefix}:{type}:{id}:ev:{eventId}  HASH rank/status/error/reason/updated_at
+///   {prefix}:{type}:{id}:ev:{eventId}  HASH rank/status/error/reason/updated_at/executions
 ///   {prefix}:{type}:{id}:events        SET of event ids (for listing)
 ///   {prefix}:{type}:{id}:killed        STRING marker
 /// The CAS runs as a Lua script so rank check + write are atomic.
@@ -28,6 +28,14 @@ public sealed class RedisExecutionStatusStore : IExecutionStatusStore
         redis.call('SADD', KEYS[2], ARGV[7])
         redis.call('EXPIRE', KEYS[2], ARGV[6])
         return 1
+        """;
+
+    // KEYS[1]=event hash; ARGV[1]=ttl. Returns the new count. The status CAS
+    // above never touches this field.
+    private const string ExecutionScript = """
+        local n = redis.call('HINCRBY', KEYS[1], 'executions', 1)
+        redis.call('EXPIRE', KEYS[1], ARGV[1])
+        return n
         """;
 
     private readonly IDatabase _db;
@@ -71,6 +79,12 @@ public sealed class RedisExecutionStatusStore : IExecutionStatusStore
         return rank.HasValue && (int)rank >= 10;
     }
 
+    public async Task<long> RecordExecutionAsync(string taskType, string taskId, string eventId, CancellationToken ct = default)
+        => (long)await _db.ScriptEvaluateAsync(
+            ExecutionScript,
+            new RedisKey[] { EventKey(taskType, taskId, eventId) },
+            new RedisValue[] { _ttl });
+
     public Task MarkKilledAsync(string taskType, string taskId, CancellationToken ct = default)
         => _db.StringSetAsync(KilledKey(taskType, taskId), "1", TimeSpan.FromSeconds(_ttl));
 
@@ -94,7 +108,8 @@ public sealed class RedisExecutionStatusStore : IExecutionStatusStore
                 ExecutionStatusExtensions.Parse(map.GetValueOrDefault("status")),
                 NullIfEmpty(map.GetValueOrDefault("error")),
                 NullIfEmpty(map.GetValueOrDefault("reason")),
-                DateTimeOffset.FromUnixTimeMilliseconds(long.Parse(map.GetValueOrDefault("updated_at") ?? "0"))));
+                DateTimeOffset.FromUnixTimeMilliseconds(long.Parse(map.GetValueOrDefault("updated_at") ?? "0")),
+                long.Parse(map.GetValueOrDefault("executions") ?? "0")));
         }
         return records.OrderBy(r => r.UpdatedAt).ToList();
     }

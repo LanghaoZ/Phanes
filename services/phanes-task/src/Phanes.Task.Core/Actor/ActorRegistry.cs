@@ -30,7 +30,7 @@ public sealed class ActorRegistry : IActorRegistry
     public ActorRegistry(
         ITaskTypeRegistry types,
         IActorScopeFactory scopes,
-        IExecutionStatusStore status,
+        StatusStoreGuard status,
         ITaskDispatcher dispatcher,
         IWatermarkManager watermark,
         IOptionsMonitor<TaskOptions> options,
