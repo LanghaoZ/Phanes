@@ -20,7 +20,7 @@ internal sealed class LoopHarness : IAsyncDisposable
 
     public ExecutionLog Log { get; } = new();
     public FakeEventSource Source { get; } = new();
-    public InMemoryExecutionStatusStore Status { get; } = new();
+    public InMemoryExecutionStatusStore Status { get; }
     public FakePublisher Publisher { get; } = new();
     public FakeFatalHandler Fatal { get; } = new();
     public WatermarkManager Watermark { get; }
@@ -28,13 +28,21 @@ internal sealed class LoopHarness : IAsyncDisposable
     public ActorRegistry Registry { get; }
     public TaskLoop Loop { get; }
 
-    public LoopHarness(IActorRegistry? registryOverride = null, Func<IExecutionStatusStore, IExecutionStatusStore>? wrapStore = null)
+    /// <param name="status">Pass the same store to a second harness to model a restart or a second instance.</param>
+    /// <param name="taskType">Registered task type; with <paramref name="newTask"/> a real task class runs instead of FakeTask.</param>
+    public LoopHarness(
+        IActorRegistry? registryOverride = null,
+        Func<IExecutionStatusStore, IExecutionStatusStore>? wrapStore = null,
+        InMemoryExecutionStatusStore? status = null,
+        string taskType = Type,
+        Func<Phanes.Task.Sdk.ITask>? newTask = null)
     {
+        Status = status ?? new InMemoryExecutionStatusStore();
         var options = Options(worker: FastWorker());
         var store = Guard(wrapStore?.Invoke(Status) ?? Status, Fatal);
         Watermark = new WatermarkManager(options, NullLogger<WatermarkManager>.Instance);
-        Scopes = new FakeScopeFactory(Log, Type);
-        Registry = new ActorRegistry(new FakeTypeRegistry(Type), Scopes, store,
+        Scopes = new FakeScopeFactory(Log, taskType) { NewTask = newTask };
+        Registry = new ActorRegistry(new FakeTypeRegistry(taskType), Scopes, store,
             new TaskDispatcher(Publisher, options, NullLogger<TaskDispatcher>.Instance),
             Watermark, options, NullLoggerFactory.Instance);
         Loop = new TaskLoop(options, Source, registryOverride ?? Registry, Watermark, store, NullLogger<TaskLoop>.Instance);

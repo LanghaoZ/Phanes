@@ -306,9 +306,10 @@ public sealed class TaskActor : ITaskActor
         }
 
         var outcome = Handoff.Ok;
-        foreach (var next in result.NextEvents)
+        for (var position = 0; position < result.NextEvents.Count; position++)
         {
-            var child = BuildChild(source, next);
+            var next = result.NextEvents[position];
+            var child = BuildChild(source, next, position);
             if (child.ChainDepth > _services.Worker.MaxChainDepth)
             {
                 _logger.LogError(
@@ -342,14 +343,16 @@ public sealed class TaskActor : ITaskActor
         return outcome;
     }
 
-    private TaskEvent BuildChild(TaskEvent source, NextEvent next)
+    private TaskEvent BuildChild(TaskEvent source, NextEvent next, int position)
     {
         var selfChain = next.TaskId == TaskId && next.TaskType == TaskType;
         var child = new TaskEvent
         {
             TaskType = next.TaskType,
             TaskId = next.TaskId,
-            EventId = string.IsNullOrEmpty(next.EventId) ? Guid.NewGuid().ToString("N") : next.EventId,
+            // Deterministic when the task did not name one: a repeated
+            // execution of `source` must emit the same id (see FollowUpId).
+            EventId = string.IsNullOrEmpty(next.EventId) ? FollowUpId.Derive(source, position) : next.EventId,
             Content = next.Content,
             Kind = TaskEventKind.Work,
             ProducerTaskId = TaskId,

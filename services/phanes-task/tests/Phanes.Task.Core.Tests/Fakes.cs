@@ -79,10 +79,14 @@ internal sealed class FakeTypeRegistry(params string[] taskTypes) : ITaskTypeReg
     public IReadOnlyCollection<TaskTypeDescriptor> All => _types.Values;
 }
 
-/// <summary>Creates one FakeTask per actor; records scopes so disposal is observable.</summary>
+/// <summary>
+/// Creates one task per actor — a FakeTask, or whatever <see cref="NewTask"/>
+/// builds (a real task class) — and records scopes so disposal is observable.
+/// </summary>
 internal sealed class FakeScopeFactory(ExecutionLog log, params string[] knownTypes) : IActorScopeFactory
 {
     public ConcurrentBag<FakeScope> Created { get; } = new();
+    public Func<ITask>? NewTask { get; init; }
 
     public IActorScope Create(string taskType, string taskId)
     {
@@ -90,14 +94,14 @@ internal sealed class FakeScopeFactory(ExecutionLog log, params string[] knownTy
         {
             throw new KeyNotFoundException(taskType);
         }
-        var scope = new FakeScope(new FakeTask(taskType, taskId, log));
+        var scope = new FakeScope(NewTask?.Invoke() ?? new FakeTask(taskType, taskId, log));
         Created.Add(scope);
         return scope;
     }
 
-    internal sealed class FakeScope(FakeTask task) : IActorScope
+    internal sealed class FakeScope(ITask task) : IActorScope
     {
-        public FakeTask FakeTask => task;
+        public FakeTask FakeTask => (FakeTask)task;
         public ITask Task => task;
         public bool Disposed { get; private set; }
         public IExecutionScope BeginExecution() => new Exec();
@@ -117,6 +121,9 @@ internal sealed class FakePublisher : ITaskEventPublisher
     public ConcurrentQueue<TaskEvent> Published { get; } = new();
     public Func<TaskEvent, Exception?>? FailWith { get; set; }
 
+    /// <summary>Called for every published event, e.g. to feed it back into a source like Kafka would.</summary>
+    public Action<TaskEvent>? OnPublished { get; set; }
+
     public Task PublishAsync(TaskEvent evt, CancellationToken ct)
     {
         var failure = FailWith?.Invoke(evt);
@@ -125,6 +132,7 @@ internal sealed class FakePublisher : ITaskEventPublisher
             throw failure;
         }
         Published.Enqueue(evt);
+        OnPublished?.Invoke(evt);
         return Task.CompletedTask;
     }
 }
@@ -144,6 +152,9 @@ internal sealed class FakeEventSource : ITaskEventSource
 
     /// <summary>Next offset to read, per partition, as last stored.</summary>
     public IReadOnlyDictionary<int, long> Positions => _positions;
+
+    /// <summary>Messages pushed so far (= the next offset).</summary>
+    public long Pushed => Interlocked.Read(ref _nextOffset);
 
     public long Push(byte[]? value, int partition = 0)
     {
