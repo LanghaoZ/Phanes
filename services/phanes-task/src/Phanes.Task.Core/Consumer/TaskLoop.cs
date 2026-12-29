@@ -79,6 +79,7 @@ public sealed class TaskLoop : BackgroundService
     {
         _source.OnPartitionsAssigned = OnPartitionsAssigned;
         _source.OnPartitionsRevoked = OnPartitionsRevoked;
+        _source.OnPartitionsLost = OnPartitionsLost;
 
         try
         {
@@ -296,6 +297,13 @@ public sealed class TaskLoop : BackgroundService
     {
         _logger.LogInformation("Partitions revoked: [{Partitions}]", string.Join(",", partitions));
         CommitWatermark(DateTime.UtcNow); // store what we can before letting go
+        ForgetPartitions(partitions);
+    }
+
+    private void OnPartitionsLost(IReadOnlyList<int> partitions)
+    {
+        // Already gone, possibly to another owner: commit nothing for them.
+        _logger.LogWarning("Partitions lost: [{Partitions}]", string.Join(",", partitions));
         ForgetPartitions(partitions);
     }
 

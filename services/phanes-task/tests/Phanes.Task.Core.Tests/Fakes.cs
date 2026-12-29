@@ -147,6 +147,7 @@ internal sealed class FakeEventSource : ITaskEventSource
 
     public Action<IReadOnlyList<int>>? OnPartitionsAssigned { get; set; }
     public Action<IReadOnlyList<int>>? OnPartitionsRevoked { get; set; }
+    public Action<IReadOnlyList<int>>? OnPartitionsLost { get; set; }
     public bool Opened { get; private set; }
     public bool Closed { get; private set; }
 

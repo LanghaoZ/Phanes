@@ -167,11 +167,16 @@ public sealed class KafkaAdapterTests : IDisposable
 
         Assert.Empty(membershipA.Owned.Intersect(membershipB.Owned));
         Assert.Equal([0, 1, 2], membershipA.Owned.Concat(membershipB.Owned).Order());
-        Assert.NotEmpty(membershipA.Revocations);
 
-        // Recorded, not asserted: this is what the assignment strategy decides.
-        // Eager strategies take back every partition and hand some of them out
-        // again; a cooperative one only takes the partitions that move.
+        // Cooperative assignment: A gives up exactly the partitions that moved
+        // to B, once. A partition A retains is never revoked (an eager
+        // strategy would take all three back and hand some out again), and
+        // nothing was reported as lost.
+        Assert.Equal(membershipB.Owned.Order(), membershipA.Revocations.SelectMany(r => r).Order());
+        Assert.Empty(membershipA.Revocations.SelectMany(r => r).Intersect(membershipA.Owned));
+        Assert.Empty(membershipB.Revocations);
+        Assert.Empty(membershipA.Losses);
+        Assert.Empty(membershipB.Losses);
         _output.WriteLine($"A owns [{string.Join(",", membershipA.Owned.Order())}], B owns [{string.Join(",", membershipB.Owned.Order())}]");
         _output.WriteLine("A was revoked: " + string.Join(" then ", membershipA.Revocations.Select(r => $"[{string.Join(",", r)}]")));
 
@@ -194,6 +199,7 @@ public sealed class KafkaAdapterTests : IDisposable
     {
         public HashSet<int> Owned { get; } = [];
         public List<IReadOnlyList<int>> Revocations { get; } = [];
+        public List<IReadOnlyList<int>> Losses { get; } = [];
         public List<int> CallbackThreads { get; } = [];
     }
 
@@ -220,6 +226,12 @@ public sealed class KafkaAdapterTests : IDisposable
             {
                 state.CallbackThreads.Add(Environment.CurrentManagedThreadId);
                 state.Revocations.Add(partitions);
+                state.Owned.ExceptWith(partitions);
+            },
+            OnPartitionsLost = partitions =>
+            {
+                state.CallbackThreads.Add(Environment.CurrentManagedThreadId);
+                state.Losses.Add(partitions);
                 state.Owned.ExceptWith(partitions);
             },
         };
