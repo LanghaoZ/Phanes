@@ -21,6 +21,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Phanes.Task.Host.Tests", "t
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Phanes.Task.Tasks.Tests", "tests\Phanes.Task.Tasks.Tests\Phanes.Task.Tasks.Tests.csproj", "{EE248E7A-420F-46D5-8D1A-A28816DA4B5C}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Phanes.Task.IntegrationTests", "tests\Phanes.Task.IntegrationTests\Phanes.Task.IntegrationTests.csproj", "{B3C0A6E2-5D1F-4E8B-9A47-2F6C1D0E7A35}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -58,6 +60,10 @@ Global
 		{EE248E7A-420F-46D5-8D1A-A28816DA4B5C}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{EE248E7A-420F-46D5-8D1A-A28816DA4B5C}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{EE248E7A-420F-46D5-8D1A-A28816DA4B5C}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B3C0A6E2-5D1F-4E8B-9A47-2F6C1D0E7A35}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B3C0A6E2-5D1F-4E8B-9A47-2F6C1D0E7A35}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B3C0A6E2-5D1F-4E8B-9A47-2F6C1D0E7A35}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B3C0A6E2-5D1F-4E8B-9A47-2F6C1D0E7A35}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{7AF1021C-739F-4A68-873B-1776C99A2BC8} = {074C0B3F-BDDE-414C-978C-847FA61A3FB9}
@@ -67,5 +73,6 @@ Global
 		{4D5CB8A9-373C-48DE-87D2-FDEC04A17AC2} = {372921DB-140D-49D6-8EEE-931819FA9351}
 		{F49F8D85-1A2A-4617-AEC8-5A6254C0357F} = {372921DB-140D-49D6-8EEE-931819FA9351}
 		{EE248E7A-420F-46D5-8D1A-A28816DA4B5C} = {372921DB-140D-49D6-8EEE-931819FA9351}
+		{B3C0A6E2-5D1F-4E8B-9A47-2F6C1D0E7A35} = {372921DB-140D-49D6-8EEE-931819FA9351}
 	EndGlobalSection
 EndGlobal
