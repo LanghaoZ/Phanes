@@ -35,6 +35,7 @@ public sealed class KafkaTaskEventSource : ITaskEventSource
             // auto-commit flushes stored offsets on its own cadence (5s).
             EnableAutoOffsetStore = false,
             EnablePartitionEof = false,
+            SessionTimeoutMs = _kafka.SessionTimeoutMs,
         };
 
         _consumer = new ConsumerBuilder<Ignore, byte[]>(config)

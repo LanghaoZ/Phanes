@@ -28,6 +28,9 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Phanes.Task.Core\Phanes.Task.Core.csproj" />
+    <!-- Build-order only: the scenario tests start the real host as child
+         processes from its own output folder; nothing is linked from it. -->
+    <ProjectReference Include="..\..\src\Phanes.Task.Host\Phanes.Task.Host.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
 </Project>

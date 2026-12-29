@@ -51,6 +51,18 @@ internal static class Infra
     }
 }
 
+/// <summary>A Fact that runs the real host against the dev Kafka and Redis; skipped when either is down.</summary>
+public sealed class HostFactAttribute : FactAttribute
+{
+    public HostFactAttribute() => Skip = Infra.SkipReasonForKafka ?? Infra.SkipReasonForRedis;
+}
+
+/// <summary>The Theory form of <see cref="HostFactAttribute"/>.</summary>
+public sealed class HostTheoryAttribute : TheoryAttribute
+{
+    public HostTheoryAttribute() => Skip = Infra.SkipReasonForKafka ?? Infra.SkipReasonForRedis;
+}
+
 /// <summary>A Fact that needs the dev Redis; skipped when it is not running.</summary>
 public sealed class RedisFactAttribute : FactAttribute
 {

@@ -49,7 +49,8 @@ public static class StatusStoreFactory
         // startup instead of connecting "later" in the background. (After a
         // successful start the client still reconnects on its own.)
         config.AbortOnConnectFail = true;
-        var endpoints = string.Join(",", config.EndPoints.Select(e => e.ToString())); // never log the full string: it can carry a password
+        // Endpoints only — the connection string itself can carry a password.
+        var endpoints = string.Join(",", config.EndPoints.Select(e => EndPointCollection.ToString(e)));
 
         try
         {

@@ -7,7 +7,7 @@ using static CoreTests.TestUtil;
 namespace CoreTests;
 
 /// <summary>
-/// The status store failing at runtime (design doc, "Redis failures"). One
+/// The status store failing at runtime (design doc, "When Redis fails"). One
 /// rule: DO NOT MOVE FORWARD. A failing call is retried briefly; if the store
 /// stays down the fatal handler is invoked (the host stops the process) and
 /// the event in hand is left exactly as it was — not executed past the failed
