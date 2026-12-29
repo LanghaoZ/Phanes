@@ -241,3 +241,59 @@ internal static class TestUtil
     public static async Task<ExecutionStatus> StatusOf(IExecutionStatusStore store, string taskType, string taskId, string eventId)
         => (await store.GetEventsAsync(taskType, taskId)).Single(e => e.EventId == eventId).Status;
 }
+
+/// <summary>
+/// A status store that fails on demand. <see cref="FailWhen"/> sees each call
+/// before it reaches the inner store; returning true makes that call throw.
+/// </summary>
+internal sealed class FaultingStatusStore(IExecutionStatusStore inner) : IExecutionStatusStore
+{
+    /// <summary>One store call: the method name, and the status for TrySet.</summary>
+    public readonly record struct Call(string Method, ExecutionStatus? Status, string TaskId, string? EventId);
+
+    public Func<Call, bool>? FailWhen { get; set; }
+    public ConcurrentQueue<Call> Failed { get; } = new();
+
+    private void Check(string method, string taskId, string? eventId = null, ExecutionStatus? status = null)
+    {
+        var call = new Call(method, status, taskId, eventId);
+        if (FailWhen?.Invoke(call) == true)
+        {
+            Failed.Enqueue(call);
+            throw new IOException($"status store unavailable ({method})");
+        }
+    }
+
+    public async Task<StatusWriteResult> TrySetAsync(
+        string taskType, string taskId, string eventId, ExecutionStatus status,
+        string? error = null, string? completionReason = null, CancellationToken ct = default)
+    {
+        await Task.Yield();
+        Check(nameof(TrySetAsync), taskId, eventId, status);
+        return await inner.TrySetAsync(taskType, taskId, eventId, status, error, completionReason, ct);
+    }
+
+    public async Task<bool> IsCompletedAsync(string taskType, string taskId, string eventId, CancellationToken ct = default)
+    {
+        await Task.Yield();
+        Check(nameof(IsCompletedAsync), taskId, eventId);
+        return await inner.IsCompletedAsync(taskType, taskId, eventId, ct);
+    }
+
+    public async Task MarkKilledAsync(string taskType, string taskId, CancellationToken ct = default)
+    {
+        await Task.Yield();
+        Check(nameof(MarkKilledAsync), taskId);
+        await inner.MarkKilledAsync(taskType, taskId, ct);
+    }
+
+    public async Task<bool> IsKilledAsync(string taskType, string taskId, CancellationToken ct = default)
+    {
+        await Task.Yield();
+        Check(nameof(IsKilledAsync), taskId);
+        return await inner.IsKilledAsync(taskType, taskId, ct);
+    }
+
+    public Task<IReadOnlyList<EventStatusRecord>> GetEventsAsync(string taskType, string taskId, CancellationToken ct = default)
+        => inner.GetEventsAsync(taskType, taskId, ct);
+}

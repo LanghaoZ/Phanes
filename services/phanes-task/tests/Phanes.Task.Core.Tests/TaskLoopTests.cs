@@ -6,45 +6,13 @@ using Phanes.Task.Core.Dispatch;
 using Phanes.Task.Core.Status;
 using Phanes.Task.Core.Watermark;
 using static CoreTests.TestUtil;
+using Harness = CoreTests.LoopHarness;
 
 namespace CoreTests;
 
 public class TaskLoopTests
 {
     private const string Type = "test.fake";
-
-    private sealed class Harness : IAsyncDisposable
-    {
-        public ExecutionLog Log { get; } = new();
-        public FakeEventSource Source { get; } = new();
-        public InMemoryExecutionStatusStore Status { get; } = new();
-        public FakePublisher Publisher { get; } = new();
-        public WatermarkManager Watermark { get; }
-        public FakeScopeFactory Scopes { get; }
-        public ActorRegistry Registry { get; }
-        public TaskLoop Loop { get; }
-
-        public Harness(IActorRegistry? registryOverride = null)
-        {
-            var options = Options(worker: FastWorker());
-            Watermark = new WatermarkManager(options, NullLogger<WatermarkManager>.Instance);
-            Scopes = new FakeScopeFactory(Log, Type);
-            Registry = new ActorRegistry(new FakeTypeRegistry(Type), Scopes, Status,
-                new TaskDispatcher(Publisher, options, NullLogger<TaskDispatcher>.Instance),
-                Watermark, options, NullLoggerFactory.Instance);
-            Loop = new TaskLoop(options, Source, registryOverride ?? Registry, Watermark, Status, NullLogger<TaskLoop>.Instance);
-        }
-
-        public Task StartAsync() => Loop.StartAsync(default);
-
-        public long Position(int partition = 0) => Source.Positions.TryGetValue(partition, out var p) ? p : -1;
-
-        public async ValueTask DisposeAsync()
-        {
-            await Loop.StopAsync(default).WaitAsync(Patience);
-            Loop.Dispose();
-        }
-    }
 
     [Fact]
     public async Task Dispatches_events_and_stores_only_the_contiguous_completed_prefix()
