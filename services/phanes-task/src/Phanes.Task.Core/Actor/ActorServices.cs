@@ -10,7 +10,7 @@ using System.Threading.Tasks;
 
 /// <summary>Framework singletons every actor needs.</summary>
 public sealed record ActorServices(
-    IExecutionStatusStore Status,
+    StatusStoreGuard Status,
     ITaskDispatcher Dispatcher,
     IWatermarkManager Watermark,
     IOptionsMonitor<TaskOptions> Options)

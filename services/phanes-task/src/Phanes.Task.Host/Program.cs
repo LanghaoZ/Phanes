@@ -4,6 +4,7 @@ using Phanes.Task.Core.Configuration;
 using Phanes.Task.Core.Consumer;
 using Phanes.Task.Core.Options;
 using Phanes.Task.Core.Registry;
+using Phanes.Task.Core.Status;
 using Phanes.Task.Sdk;
 using Phanes.Task.Host;
 using Serilog;
@@ -58,6 +59,12 @@ try
     // Type-level shared setup (ITaskTypeSetup.Configure) runs once, now that
     // the container exists; contexts are sealed afterwards.
     var root = app.Services.GetAutofacRoot();
+
+    // Redis is required. Resolve the status store now: a missing or
+    // unreachable Redis throws here, before Kafka is touched and before the
+    // HTTP port opens — not at the first event.
+    root.Resolve<IExecutionStatusStore>();
+
     root.Resolve<TaskTypeRegistry>()
         .ConfigureSharedContexts(descriptor =>
         {
@@ -73,6 +80,7 @@ try
 catch (Exception ex)
 {
     Log.Fatal(ex, "phanes-task failed to start");
+    Environment.ExitCode = HostFatalErrorHandler.ExitCode;
 }
 finally
 {

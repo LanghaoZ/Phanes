@@ -26,6 +26,11 @@ using System.Threading.Tasks;
 ///   → release the offset (completion notification)
 /// Shutdown mid-execution leaves the event non-terminal and unreleased so
 /// Kafka redelivers it; a kill records Killed and releases.
+///
+/// An offset is released only AFTER its terminal status is in the store. If
+/// the store stays down (StatusStoreUnavailableException from the guard, which
+/// has already stopped the host) the actor retires and leaves the event as it
+/// is: unreleased, to be redelivered after restart.
 /// </summary>
 public sealed class TaskActor : ITaskActor
 {
@@ -138,6 +143,12 @@ public sealed class TaskActor : ITaskActor
         {
             // shutdown or kill — handled in finally
         }
+        catch (StatusStoreUnavailableException ex)
+        {
+            // The service is stopping. Whatever this actor holds stays
+            // unreleased → redelivered after restart.
+            _logger.LogError(ex, "Status store unavailable; actor retiring without releasing its events.");
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Actor run loop faulted; retiring actor.");
@@ -202,7 +213,8 @@ public sealed class TaskActor : ITaskActor
         activity?.SetTag("phanes.task_id", TaskId);
         activity?.SetTag("phanes.event_id", evt.EventId);
 
-        TaskResult result;
+        TaskResult? result = null;
+        Exception? thrown = null;
         try
         {
             using var execution = _scope.BeginExecution();
@@ -230,9 +242,19 @@ public sealed class TaskActor : ITaskActor
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Task execution threw.");
-            activity?.SetStatus(ActivityStatusCode.Error, ex.GetType().Name);
-            await WriteTerminalAsync(evt, ExecutionStatus.Failed, $"{ex.GetType().Name}: {ex.Message}");
+            thrown = ex;
+        }
+
+        // The task code ran to an outcome: count it before anything else, so a
+        // second execution of the same event is visible in its status record.
+        await _services.Status.RecordExecutionAsync(TaskType, TaskId, evt.EventId, CancellationToken.None);
+
+        if (thrown is not null || result is null)
+        {
+            _logger.LogError(thrown, "Task execution threw.");
+            activity?.SetStatus(ActivityStatusCode.Error, thrown?.GetType().Name);
+            await WriteTerminalAsync(evt, ExecutionStatus.Failed,
+                thrown is null ? "task returned no result" : $"{thrown.GetType().Name}: {thrown.Message}");
             Release(envelope);
             return;
         }
@@ -359,22 +381,20 @@ public sealed class TaskActor : ITaskActor
         }
     }
 
+    /// <summary>
+    /// Record the terminal status. Throws StatusStoreUnavailableException when
+    /// the store stays down: callers release the offset only on the line after
+    /// this call, so a status that was not written is never released.
+    /// </summary>
     private async global::System.Threading.Tasks.Task WriteTerminalAsync(TaskEvent evt, ExecutionStatus status, string? error, string? reason = null)
     {
-        try
+        if (status != ExecutionStatus.Killed
+            && await _services.Status.IsKilledAsync(TaskType, TaskId, CancellationToken.None))
         {
-            if (status != ExecutionStatus.Killed
-                && await _services.Status.IsKilledAsync(TaskType, TaskId, CancellationToken.None))
-            {
-                status = ExecutionStatus.Killed;
-                error = "task killed";
-            }
-            await _services.Status.TrySetAsync(TaskType, TaskId, evt.EventId, status, error, reason, CancellationToken.None);
+            status = ExecutionStatus.Killed;
+            error = "task killed";
         }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to record terminal status {Status}.", status);
-        }
+        await _services.Status.TrySetAsync(TaskType, TaskId, evt.EventId, status, error, reason, CancellationToken.None);
     }
 
     private void Release(TaskEventEnvelope envelope)
@@ -416,10 +436,18 @@ public sealed class TaskActor : ITaskActor
         while (_mailbox.Reader.TryRead(out var envelope))
         {
             abandoned++;
-            if (killed)
+            if (!killed)
+            {
+                continue;
+            }
+            try
             {
                 await WriteTerminalAsync(envelope.Event, ExecutionStatus.Killed, "task killed before execution");
                 Release(envelope);
+            }
+            catch (StatusStoreUnavailableException)
+            {
+                killed = false; // store is down: leave the rest unreleased for redelivery
             }
         }
         if (abandoned > 0)

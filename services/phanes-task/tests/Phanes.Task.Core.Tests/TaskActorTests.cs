@@ -7,44 +7,13 @@ using Phanes.Task.Core.Status;
 using Phanes.Task.Core.Watermark;
 using Phanes.Task.Sdk;
 using static CoreTests.TestUtil;
+using Harness = CoreTests.ActorHarness;
 
 namespace CoreTests;
 
 public class TaskActorTests
 {
     private const string Type = "test.fake";
-
-    private sealed class Harness
-    {
-        public ExecutionLog Log { get; } = new();
-        public InMemoryExecutionStatusStore Status { get; } = new();
-        public FakePublisher Publisher { get; } = new();
-        public WatermarkManager Watermark { get; } = TestUtil.Watermark();
-        public TaskDispatcher Dispatcher { get; }
-        public FakeScopeFactory Scopes { get; }
-        public ActorServices Services { get; }
-
-        public Harness(double idleSeconds = 300, int mailbox = 8, int maxChainDepth = 64)
-        {
-            Dispatcher = new TaskDispatcher(Publisher, Options(), NullLogger<TaskDispatcher>.Instance);
-            Scopes = new FakeScopeFactory(Log, Type);
-            Services = new ActorServices(Status, Dispatcher, Watermark, Options(worker: FastWorker(idleSeconds, mailbox, maxChainDepth)));
-        }
-
-        public TaskActor NewActor(string taskId = "task-1")
-        {
-            var descriptor = new TaskTypeDescriptor(Type, typeof(FakeTask), new FakeContext(Type), NullLogger.Instance);
-            return new TaskActor(taskId, descriptor, Scopes.Create(Type, taskId), Services, NullLogger<TaskActor>.Instance);
-        }
-
-        /// <summary>Drain watermark notifications; returns released (completed) offsets for partition 0.</summary>
-        public long Cursor()
-        {
-            Watermark.InitializePartition(0, 0);
-            Watermark.Advance(DateTime.UtcNow);
-            return Watermark.Snapshot.Single(s => s.Partition == 0).CommittedOffset;
-        }
-    }
 
     // ------------------------------------------------------------ lifecycle
 
@@ -267,6 +236,43 @@ public class TaskActorTests
 
         Assert.Equal(ExecutionStatus.Processing, await StatusOf(h.Status, Type, "task-1", "e0"));
         Assert.Equal(-1, h.Cursor()); // nothing released → Kafka redelivers
+    }
+
+    [Fact]
+    public async Task Counts_one_execution_per_run_that_reached_an_outcome_and_none_for_skipped_or_interrupted_ones()
+    {
+        var h = new Harness();
+        await h.Status.TrySetAsync(Type, "task-1", "dup", ExecutionStatus.Completed);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Log.OnExecute = async (exec, evt, ct) =>
+        {
+            switch (evt.EventId)
+            {
+                case "throw": throw new InvalidOperationException("boom");
+                case "notok": return TaskResults.Fail(exec, "nope");
+                case "interrupted": started.TrySetResult(); await Task.Delay(Timeout.Infinite, ct); return null;
+                default: return null;
+            }
+        };
+        var actor = h.NewActor();
+        using var cts = new CancellationTokenSource();
+        var run = actor.RunAsync(cts.Token);
+
+        var offset = 0;
+        foreach (var id in new[] { "ok", "throw", "notok", "dup", "interrupted" })
+        {
+            await actor.EnqueueAsync(Envelope("task-1", id, offset++), default);
+        }
+        await started.Task.WaitAsync(Patience);
+        cts.Cancel(); // shutdown while "interrupted" is executing
+        await run.WaitAsync(Patience);
+
+        var executions = (await h.Status.GetEventsAsync(Type, "task-1")).ToDictionary(r => r.EventId, r => r.Executions);
+        Assert.Equal(1, executions["ok"]);
+        Assert.Equal(1, executions["throw"]);
+        Assert.Equal(1, executions["notok"]);
+        Assert.Equal(0, executions["dup"]);          // already terminal: skipped, not run
+        Assert.Equal(0, executions["interrupted"]);  // cancelled mid-run: will be redelivered and counted then
     }
 
     // ------------------------------------------------------------ continuation

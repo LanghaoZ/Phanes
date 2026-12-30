@@ -4,6 +4,7 @@ using Microsoft.Extensions.Options;
 using Phanes.Task.Core.Actor;
 using Phanes.Task.Core.Consumer;
 using Phanes.Task.Core.Dispatch;
+using Phanes.Task.Core.Hosting;
 using Phanes.Task.Core.Options;
 using Phanes.Task.Core.Registry;
 using Phanes.Task.Core.Status;
@@ -11,7 +12,6 @@ using Phanes.Task.Core.Watermark;
 using Phanes.Task.Sdk;
 using Phanes.Task.Tasks;
 using Serilog.Extensions.Logging;
-using StackExchange.Redis;
 
 namespace Phanes.Task.Host;
 
@@ -46,19 +46,18 @@ internal sealed class TaskModule : Autofac.Module
         builder.RegisterType<KafkaTaskEventPublisher>().As<ITaskEventPublisher>().SingleInstance();
         builder.RegisterType<TaskDispatcher>().As<ITaskDispatcher>().SingleInstance();
 
-        builder.Register(ctx =>
-            {
-                var options = ctx.Resolve<IOptions<TaskOptions>>().Value.Redis;
-                var logger = ctx.Resolve<ILogger<TaskModule>>();
-                if (string.IsNullOrWhiteSpace(options.ConnectionString))
-                {
-                    logger.LogWarning("Redis:ConnectionString is empty — using the IN-MEMORY status store (not durable).");
-                    return (IExecutionStatusStore)new InMemoryExecutionStatusStore();
-                }
-                var redis = ConnectionMultiplexer.Connect(options.ConnectionString);
-                return new RedisExecutionStatusStore(redis, ctx.Resolve<IOptions<TaskOptions>>());
-            })
+        // Redis is required. The factory throws when it is not configured or
+        // not reachable; Program.cs resolves the store before the host starts,
+        // so that failure happens at boot. The in-memory store is reachable
+        // only through Redis:UseInMemoryStoreForTests.
+        builder.Register(ctx => StatusStoreFactory.Create(
+                ctx.Resolve<IOptions<TaskOptions>>(), ctx.Resolve<ILogger<TaskModule>>()))
             .As<IExecutionStatusStore>()
             .SingleInstance();
+
+        // The loop and the actors reach the store only through the guard
+        // (retry, then stop the process); the HTTP API reads the store directly.
+        builder.RegisterType<StatusStoreGuard>().AsSelf().SingleInstance();
+        builder.RegisterType<HostFatalErrorHandler>().As<IFatalErrorHandler>().SingleInstance();
     }
 }

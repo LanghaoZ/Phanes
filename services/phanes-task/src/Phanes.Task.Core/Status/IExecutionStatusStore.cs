@@ -11,12 +11,18 @@ public enum StatusWriteResult
     AlreadyTerminal,
 }
 
+/// <param name="Executions">
+/// How many times the task code ran to an outcome (returned or threw) for this
+/// event, across all instances. 1 is the normal case; more means the event was
+/// executed again — the visible cost of at-least-once delivery.
+/// </param>
 public sealed record EventStatusRecord(
     string EventId,
     ExecutionStatus Status,
     string? Error,
     string? CompletionReason,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    long Executions = 0);
 
 /// <summary>
 /// Durable per-event execution status plus a per-task kill marker. Keyed by
@@ -32,6 +38,14 @@ public interface IExecutionStatusStore
         string? error = null, string? completionReason = null, CancellationToken ct = default);
 
     Task<bool> IsCompletedAsync(string taskType, string taskId, string eventId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Count one finished run of the task code for this event and return the
+    /// new total. Independent of the status CAS: a run whose terminal write
+    /// then loses the race is still counted. Interrupted runs (shutdown, kill)
+    /// are not counted by the caller.
+    /// </summary>
+    Task<long> RecordExecutionAsync(string taskType, string taskId, string eventId, CancellationToken ct = default);
 
     Task MarkKilledAsync(string taskType, string taskId, CancellationToken ct = default);
     Task<bool> IsKilledAsync(string taskType, string taskId, CancellationToken ct = default);

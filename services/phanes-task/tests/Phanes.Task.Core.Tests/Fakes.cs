@@ -6,6 +6,7 @@ using Phanes.Task.Contracts;
 using Phanes.Task.Core.Actor;
 using Phanes.Task.Core.Consumer;
 using Phanes.Task.Core.Dispatch;
+using Phanes.Task.Core.Hosting;
 using Phanes.Task.Core.Model;
 using Phanes.Task.Core.Options;
 using Phanes.Task.Core.Registry;
@@ -196,7 +197,14 @@ internal static class TestUtil
             Worker = worker ?? new WorkerOptions(),
             Kafka = kafka ?? new KafkaOptions { PollTimeoutMs = 5 },
             Dispatcher = dispatcher ?? new DispatcherOptions(),
+            Redis = new RedisOptions { RetryAttempts = StoreAttempts, RetryBackoffMs = 1 },
         });
+
+    /// <summary>Attempts the guard makes per store call in tests (the production default).</summary>
+    public const int StoreAttempts = 3;
+
+    public static StatusStoreGuard Guard(IExecutionStatusStore store, IFatalErrorHandler? fatal = null)
+        => new(store, Options(), fatal ?? new FakeFatalHandler(), NullLogger<StatusStoreGuard>.Instance);
 
     /// <summary>IOptionsMonitor over a fixed value; tests can swap it to simulate a hot reload.</summary>
     public sealed class StaticMonitor(TaskOptions value) : IOptionsMonitor<TaskOptions>
@@ -240,4 +248,74 @@ internal static class TestUtil
 
     public static async Task<ExecutionStatus> StatusOf(IExecutionStatusStore store, string taskType, string taskId, string eventId)
         => (await store.GetEventsAsync(taskType, taskId)).Single(e => e.EventId == eventId).Status;
+}
+
+/// <summary>
+/// A status store that fails on demand. <see cref="FailWhen"/> sees each call
+/// before it reaches the inner store; returning true makes that call throw.
+/// </summary>
+internal sealed class FaultingStatusStore(IExecutionStatusStore inner) : IExecutionStatusStore
+{
+    /// <summary>One store call: the method name, and the status for TrySet.</summary>
+    public readonly record struct Call(string Method, ExecutionStatus? Status, string TaskId, string? EventId);
+
+    public Func<Call, bool>? FailWhen { get; set; }
+    public ConcurrentQueue<Call> Failed { get; } = new();
+
+    private void Check(string method, string taskId, string? eventId = null, ExecutionStatus? status = null)
+    {
+        var call = new Call(method, status, taskId, eventId);
+        if (FailWhen?.Invoke(call) == true)
+        {
+            Failed.Enqueue(call);
+            throw new IOException($"status store unavailable ({method})");
+        }
+    }
+
+    public async Task<StatusWriteResult> TrySetAsync(
+        string taskType, string taskId, string eventId, ExecutionStatus status,
+        string? error = null, string? completionReason = null, CancellationToken ct = default)
+    {
+        await Task.Yield();
+        Check(nameof(TrySetAsync), taskId, eventId, status);
+        return await inner.TrySetAsync(taskType, taskId, eventId, status, error, completionReason, ct);
+    }
+
+    public async Task<bool> IsCompletedAsync(string taskType, string taskId, string eventId, CancellationToken ct = default)
+    {
+        await Task.Yield();
+        Check(nameof(IsCompletedAsync), taskId, eventId);
+        return await inner.IsCompletedAsync(taskType, taskId, eventId, ct);
+    }
+
+    public async Task<long> RecordExecutionAsync(string taskType, string taskId, string eventId, CancellationToken ct = default)
+    {
+        await Task.Yield();
+        Check(nameof(RecordExecutionAsync), taskId, eventId);
+        return await inner.RecordExecutionAsync(taskType, taskId, eventId, ct);
+    }
+
+    public async Task MarkKilledAsync(string taskType, string taskId, CancellationToken ct = default)
+    {
+        await Task.Yield();
+        Check(nameof(MarkKilledAsync), taskId);
+        await inner.MarkKilledAsync(taskType, taskId, ct);
+    }
+
+    public async Task<bool> IsKilledAsync(string taskType, string taskId, CancellationToken ct = default)
+    {
+        await Task.Yield();
+        Check(nameof(IsKilledAsync), taskId);
+        return await inner.IsKilledAsync(taskType, taskId, ct);
+    }
+
+    public Task<IReadOnlyList<EventStatusRecord>> GetEventsAsync(string taskType, string taskId, CancellationToken ct = default)
+        => inner.GetEventsAsync(taskType, taskId, ct);
+}
+
+/// <summary>Records fatal failures instead of stopping a process.</summary>
+internal sealed class FakeFatalHandler : IFatalErrorHandler
+{
+    public ConcurrentQueue<(string Reason, Exception? Exception)> Failures { get; } = new();
+    public void Fail(string reason, Exception? exception = null) => Failures.Enqueue((reason, exception));
 }

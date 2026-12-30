@@ -3,7 +3,9 @@
 #
 #   infra   start shared dev infra (Kafka/MySQL/Redis/Mongo) via deploy/infra.dev.yml
 #   build   dotnet build the Task solution
-#   test    run the Task test suite
+#   test    run the Task test suite (integration tests are skipped if Kafka/Redis are down)
+#   itest   run only the integration tests against local Kafka/Redis; fails if they are down
+#           (adapters + crash/rebalance scenarios that start, kill and restart the real host; ~2 min)
 #   run     run the host in Development (Kafka localhost:9092, Redis localhost:6379)
 #           — a Debug build, so the VS Code ".NET Attach" debugger can attach any time
 #   smoke   exercise the running host: echo / countdown / flaky / slow+kill, print statuses
@@ -25,6 +27,9 @@ case "$cmd" in
     ;;
   test)
     dotnet test "$TASK/Phanes.Task.sln" --nologo -v q
+    ;;
+  itest)
+    PHANES_ITEST_REQUIRE_INFRA=1 dotnet test "$TASK/tests/Phanes.Task.IntegrationTests" --nologo -v q
     ;;
   run)
     cd "$TASK/src/Phanes.Task.Host"
@@ -56,6 +61,6 @@ case "$cmd" in
       --bootstrap-server localhost:9092 --describe --group phanes-task
     ;;
   *)
-    sed -n '2,12p' "$0"
+    sed -n '2,13p' "$0"
     ;;
 esac
