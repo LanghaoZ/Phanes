@@ -22,6 +22,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Phanes.Task.Core\Phanes.Task.Core.csproj" />
+    <!-- The real phanes.countdown drives the follow-up chain tests. -->
+    <ProjectReference Include="..\..\src\Phanes.Task.Tasks\Phanes.Task.Tasks.csproj" />
   </ItemGroup>
 
 </Project>

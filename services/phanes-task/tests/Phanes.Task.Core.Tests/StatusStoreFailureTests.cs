@@ -122,7 +122,7 @@ public class StatusStoreFailureTests
     {
         FaultingStatusStore store = null!;
         var h = new ActorHarness(wrapStore: inner => store = new FaultingStatusStore(inner));
-        store.FailWhen = c => Is(c, nameof(IExecutionStatusStore.TrySetAsync), ExecutionStatus.Processing);
+        store.FailWhen = c => Is(c, nameof(IExecutionStatusStore.TryClaimAsync));
         var actor = h.NewActor();
         var run = actor.RunAsync(default);
         h.Watermark.InitializePartition(0, 0);

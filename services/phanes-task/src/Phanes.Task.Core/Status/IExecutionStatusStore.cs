@@ -11,6 +11,17 @@ public enum StatusWriteResult
     AlreadyTerminal,
 }
 
+/// <summary>Outcome of claiming an event for execution.</summary>
+public enum ClaimResult
+{
+    /// <summary>The caller holds the lease (new, or renewed) and the event is Processing.</summary>
+    Claimed,
+    /// <summary>The event already has a terminal status: nothing to execute.</summary>
+    AlreadyTerminal,
+    /// <summary>Another instance holds an unexpired lease: it is executing the event right now.</summary>
+    HeldByOther,
+}
+
 /// <param name="Executions">
 /// How many times the task code ran to an outcome (returned or threw) for this
 /// event, across all instances. 1 is the normal case; more means the event was
@@ -38,6 +49,26 @@ public interface IExecutionStatusStore
         string? error = null, string? completionReason = null, CancellationToken ct = default);
 
     Task<bool> IsCompletedAsync(string taskType, string taskId, string eventId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Claim an event for execution and take (or renew) the lease on it, as
+    /// ONE atomic step:
+    ///   terminal status recorded            → AlreadyTerminal
+    ///   unexpired lease of another owner    → HeldByOther
+    ///   otherwise                           → Claimed: lease = owner for
+    ///                                         <paramref name="lease"/>, status Processing.
+    /// The owner that holds the lease calls this again to renew it. The lease
+    /// says "somebody alive is executing this right now"; it expires on its
+    /// own if the owner stops renewing, and a terminal write removes it.
+    /// </summary>
+    Task<ClaimResult> TryClaimAsync(
+        string taskType, string taskId, string eventId, string owner, TimeSpan lease, CancellationToken ct = default);
+
+    /// <summary>
+    /// Give the lease up without finishing (cancelled execution on a graceful
+    /// stop). Only the holder's own lease is removed; the status is untouched.
+    /// </summary>
+    Task ReleaseClaimAsync(string taskType, string taskId, string eventId, string owner, CancellationToken ct = default);
 
     /// <summary>
     /// Count one finished run of the task code for this event and return the

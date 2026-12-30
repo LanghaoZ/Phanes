@@ -21,6 +21,8 @@ public class ActorRegistryTests
             Guard(new InMemoryExecutionStatusStore()),
             new TaskDispatcher(new FakePublisher(), Options(), NullLogger<TaskDispatcher>.Instance),
             Watermark(),
+            new Phanes.Task.Core.Consumer.PartitionOwnership(),
+            new Phanes.Task.Core.Hosting.InstanceIdentity("instance-a"),
             Options(worker: FastWorker()),
             NullLoggerFactory.Instance);
     }

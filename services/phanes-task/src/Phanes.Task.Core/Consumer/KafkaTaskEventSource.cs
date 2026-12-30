@@ -22,6 +22,7 @@ public sealed class KafkaTaskEventSource : ITaskEventSource
 
     public Action<IReadOnlyList<int>>? OnPartitionsAssigned { get; set; }
     public Action<IReadOnlyList<int>>? OnPartitionsRevoked  { get; set; }
+    public Action<IReadOnlyList<int>>? OnPartitionsLost { get; set; }
 
     public void Open()
     {
@@ -36,6 +37,13 @@ public sealed class KafkaTaskEventSource : ITaskEventSource
             EnableAutoOffsetStore = false,
             EnablePartitionEof = false,
             SessionTimeoutMs = _kafka.SessionTimeoutMs,
+            // Incremental rebalancing: only partitions that actually move are
+            // revoked; the rest keep being consumed, so an instance does not
+            // re-read its own in-flight events on every rebalance. Every
+            // member of a group must use the same kind of strategy — eager
+            // (range, roundrobin) and cooperative members cannot share a
+            // group, so switch with all instances stopped.
+            PartitionAssignmentStrategy = PartitionAssignmentStrategy.CooperativeSticky,
         };
 
         _consumer = new ConsumerBuilder<Ignore, byte[]>(config)
@@ -45,11 +53,20 @@ public sealed class KafkaTaskEventSource : ITaskEventSource
             .SetLogHandler((_, m) => _logger.LogDebug(
                 "Kafka client log: facility={Facility} level={Level} message={Message}",
                 m.Facility, m.Level, m.Message))
-            // Both handlers run on the polling thread, inside Consume().
+            // All three handlers run on the polling thread, inside Consume()
+            // (or Close()). They are the Action overloads: the client applies
+            // the incremental assign/unassign itself after the handler returns
+            // — Confluent.Kafka documents that (Incremental)Assign/Unassign
+            // must not be called from a handler. With the cooperative strategy
+            // the handlers receive only the partitions being added or removed.
             .SetPartitionsAssignedHandler((_, partitions) =>
                 OnPartitionsAssigned?.Invoke(partitions.Select(p => p.Partition.Value).ToList()))
             .SetPartitionsRevokedHandler((_, partitions) =>
                 OnPartitionsRevoked?.Invoke(partitions.Select(p => p.Partition.Value).ToList()))
+            // Without this handler the client would report lost partitions
+            // through the revoked handler, where the loop commits.
+            .SetPartitionsLostHandler((_, partitions) =>
+                OnPartitionsLost?.Invoke(partitions.Select(p => p.Partition.Value).ToList()))
             .Build();
 
         _consumer.Subscribe(_kafka.Topic);

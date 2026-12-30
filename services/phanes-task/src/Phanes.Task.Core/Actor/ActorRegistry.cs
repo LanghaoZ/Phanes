@@ -1,6 +1,8 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Phanes.Task.Core.Consumer;
 using Phanes.Task.Core.Dispatch;
+using Phanes.Task.Core.Hosting;
 using Phanes.Task.Core.Options;
 using Phanes.Task.Core.Registry;
 using Phanes.Task.Core.Status;
@@ -33,12 +35,14 @@ public sealed class ActorRegistry : IActorRegistry
         StatusStoreGuard status,
         ITaskDispatcher dispatcher,
         IWatermarkManager watermark,
+        PartitionOwnership ownership,
+        InstanceIdentity instance,
         IOptionsMonitor<TaskOptions> options,
         ILoggerFactory loggerFactory)
     {
         _types = types;
         _scopes = scopes;
-        _services = new ActorServices(status, dispatcher, watermark, options);
+        _services = new ActorServices(status, dispatcher, watermark, ownership, instance, options);
         _loggerFactory = loggerFactory;
         _logger = loggerFactory.CreateLogger<ActorRegistry>();
     }

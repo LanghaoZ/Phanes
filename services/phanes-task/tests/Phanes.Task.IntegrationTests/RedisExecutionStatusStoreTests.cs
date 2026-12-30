@@ -160,6 +160,132 @@ public sealed class RedisExecutionStatusStoreTests : IDisposable
             TimeSpan.FromSeconds(TtlSeconds - 60), TimeSpan.FromSeconds(TtlSeconds));
     }
 
+    // ------------------------------------------------------- claim and lease
+
+    private static readonly TimeSpan Lease = TimeSpan.FromSeconds(30);
+    private string LeaseKey(string eventId = "e") => $"{_prefix}:t:a:lease:{eventId}";
+
+    [RedisFact]
+    public async Task Claim_has_three_outcomes_decided_in_one_step()
+    {
+        Assert.Equal(ClaimResult.Claimed, await _store.TryClaimAsync("t", "a", "e", "instance-a", Lease));
+        Assert.Equal(ExecutionStatus.Processing, (await _store.GetEventsAsync("t", "a")).Single().Status);
+
+        Assert.Equal(ClaimResult.HeldByOther, await _store.TryClaimAsync("t", "a", "e", "instance-b", Lease));
+        Assert.Equal(ClaimResult.Claimed, await _store.TryClaimAsync("t", "a", "e", "instance-a", Lease)); // holder renews
+
+        await _store.TrySetAsync("t", "a", "e", ExecutionStatus.Completed);
+        Assert.Equal(ClaimResult.AlreadyTerminal, await _store.TryClaimAsync("t", "a", "e", "instance-a", Lease));
+        Assert.Equal(ClaimResult.AlreadyTerminal, await _store.TryClaimAsync("t", "a", "e", "instance-b", Lease));
+    }
+
+    [RedisFact]
+    public async Task Concurrent_claims_by_different_instances_have_exactly_one_winner()
+    {
+        using var second = ConnectionMultiplexer.Connect(Infra.Redis);
+        var stores = new[] { _store, NewStore(second) };
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 40).Select(i =>
+            stores[i % 2].TryClaimAsync("t", "a", "e", $"instance-{i}", Lease)));
+
+        Assert.Equal(1, results.Count(r => r == ClaimResult.Claimed));
+        Assert.Equal(39, results.Count(r => r == ClaimResult.HeldByOther));
+    }
+
+    [RedisFact]
+    public async Task The_lease_expires_in_redis_when_nobody_renews_it()
+    {
+        var lease = TimeSpan.FromMilliseconds(400);
+        await _store.TryClaimAsync("t", "a", "e", "instance-a", lease);
+        Assert.Equal("instance-a", (string?)await _redis.GetDatabase().StringGetAsync(LeaseKey()));
+        Assert.InRange((await _redis.GetDatabase().KeyTimeToLiveAsync(LeaseKey()))!.Value.TotalMilliseconds, 1, 400);
+        Assert.Equal(ClaimResult.HeldByOther, await _store.TryClaimAsync("t", "a", "e", "instance-b", lease));
+
+        await Task.Delay(lease + TimeSpan.FromMilliseconds(200)); // the owner is gone: no renewal
+
+        Assert.Equal(ClaimResult.Claimed, await _store.TryClaimAsync("t", "a", "e", "instance-b", lease));
+        Assert.Equal(ClaimResult.HeldByOther, await _store.TryClaimAsync("t", "a", "e", "instance-a", lease));
+    }
+
+    [RedisFact]
+    public async Task Renewing_keeps_the_lease_past_its_original_expiry()
+    {
+        var lease = TimeSpan.FromMilliseconds(600);
+        await _store.TryClaimAsync("t", "a", "e", "instance-a", lease);
+        for (var i = 0; i < 6; i++) // 1.2 s in all, two lease periods
+        {
+            await Task.Delay(200);
+            Assert.Equal(ClaimResult.Claimed, await _store.TryClaimAsync("t", "a", "e", "instance-a", lease));
+            Assert.Equal(ClaimResult.HeldByOther, await _store.TryClaimAsync("t", "a", "e", "instance-b", lease));
+        }
+    }
+
+    [RedisFact]
+    public async Task Release_removes_only_the_holders_own_lease_and_leaves_the_status()
+    {
+        await _store.TryClaimAsync("t", "a", "e", "instance-a", Lease);
+
+        await _store.ReleaseClaimAsync("t", "a", "e", "instance-b");
+        Assert.True(await _redis.GetDatabase().KeyExistsAsync(LeaseKey()));
+
+        await _store.ReleaseClaimAsync("t", "a", "e", "instance-a");
+        Assert.False(await _redis.GetDatabase().KeyExistsAsync(LeaseKey()));
+        Assert.Equal(ExecutionStatus.Processing, (await _store.GetEventsAsync("t", "a")).Single().Status);
+        Assert.Equal(ClaimResult.Claimed, await _store.TryClaimAsync("t", "a", "e", "instance-b", Lease));
+    }
+
+    [RedisFact]
+    public async Task A_terminal_write_removes_the_lease_and_other_writes_do_not()
+    {
+        await _store.TryClaimAsync("t", "a", "e", "instance-a", Lease);
+        await _store.TrySetAsync("t", "a", "e", ExecutionStatus.Processing); // stale
+        await _store.RecordExecutionAsync("t", "a", "e");
+        Assert.True(await _redis.GetDatabase().KeyExistsAsync(LeaseKey()));
+
+        await _store.TrySetAsync("t", "a", "e", ExecutionStatus.Failed, "boom");
+        Assert.False(await _redis.GetDatabase().KeyExistsAsync(LeaseKey()));
+    }
+
+    [RedisFact]
+    public async Task Claim_keeps_what_the_record_already_holds()
+    {
+        await _store.TrySetAsync("t", "a", "e", ExecutionStatus.Received);
+        await _store.RecordExecutionAsync("t", "a", "e");
+        await _store.TrySetAsync("t", "a", "e2", ExecutionStatus.Processing, "why");
+        var before = (await _store.GetEventsAsync("t", "a")).Single(r => r.EventId == "e2");
+
+        await _store.TryClaimAsync("t", "a", "e", "instance-a", Lease);
+        await _store.TryClaimAsync("t", "a", "e2", "instance-a", Lease);
+        await _store.TryClaimAsync("t", "a", "e2", "instance-a", Lease); // a renewal
+
+        var records = await _store.GetEventsAsync("t", "a");
+        var record = records.Single(r => r.EventId == "e");
+        Assert.Equal((ExecutionStatus.Processing, 1L), (record.Status, record.Executions)); // raised, count kept
+        Assert.Equal(before, records.Single(r => r.EventId == "e2"));                       // already Processing: untouched
+        var ttl = await _redis.GetDatabase().KeyTimeToLiveAsync($"{_prefix}:t:a:ev:e");
+        Assert.InRange(ttl!.Value.TotalSeconds, TtlSeconds - 30, TtlSeconds);
+    }
+
+    [RedisFact]
+    public async Task Lease_expiry_agrees_with_the_in_memory_store()
+    {
+        var memory = new InMemoryExecutionStatusStore();
+        var lease = TimeSpan.FromMilliseconds(400);
+        IExecutionStatusStore[] both = [memory, _store];
+
+        foreach (var store in both)
+        {
+            Assert.Equal(ClaimResult.Claimed, await store.TryClaimAsync("t", "a", "e", "instance-a", lease));
+            Assert.Equal(ClaimResult.HeldByOther, await store.TryClaimAsync("t", "a", "e", "instance-b", lease));
+        }
+        await Task.Delay(lease + TimeSpan.FromMilliseconds(200));
+        foreach (var store in both)
+        {
+            Assert.Equal(ClaimResult.Claimed, await store.TryClaimAsync("t", "a", "e", "instance-b", lease));
+            Assert.Equal(ClaimResult.HeldByOther, await store.TryClaimAsync("t", "a", "e", "instance-a", lease));
+        }
+    }
+
     // ------------------------------------------------- parity with the fake
 
     /// <summary>
@@ -190,6 +316,22 @@ public sealed class RedisExecutionStatusStoreTests : IDisposable
                 Assert.Equal(
                     await memory.RecordExecutionAsync("t", taskId, eventId),
                     await _store.RecordExecutionAsync("t", taskId, eventId));
+            }
+
+            // Claims and releases by two instances, interleaved with the plain
+            // writes. The lease is long: expiry has its own test below.
+            var owner = random.Next(2) == 0 ? "instance-a" : "instance-b";
+            switch (random.Next(6))
+            {
+                case 0 or 1:
+                    var expectedClaim = await memory.TryClaimAsync("t", taskId, eventId, owner, TimeSpan.FromMinutes(10));
+                    var actualClaim = await _store.TryClaimAsync("t", taskId, eventId, owner, TimeSpan.FromMinutes(10));
+                    Assert.True(expectedClaim == actualClaim, $"op {i}: {taskId}/{eventId} claim by {owner}: memory={expectedClaim} redis={actualClaim}");
+                    break;
+                case 2:
+                    await memory.ReleaseClaimAsync("t", taskId, eventId, owner);
+                    await _store.ReleaseClaimAsync("t", taskId, eventId, owner);
+                    break;
             }
         }
 
@@ -273,7 +415,7 @@ public sealed class RedisExecutionStatusStoreTests : IDisposable
     [RedisFact]
     public async Task Every_key_is_under_the_prefix_and_expires()
     {
-        await _store.TrySetAsync("phanes.echo", "task-1", "ev-1", ExecutionStatus.Processing);
+        await _store.TryClaimAsync("phanes.echo", "task-1", "ev-1", "instance-a", TimeSpan.FromSeconds(TtlSeconds));
         await _store.MarkKilledAsync("phanes.echo", "task-1");
 
         var db = _redis.GetDatabase();
@@ -282,6 +424,7 @@ public sealed class RedisExecutionStatusStoreTests : IDisposable
             $"{_prefix}:phanes.echo:task-1:ev:ev-1",
             $"{_prefix}:phanes.echo:task-1:events",
             $"{_prefix}:phanes.echo:task-1:killed",
+            $"{_prefix}:phanes.echo:task-1:lease:ev-1",
         };
         var actual = _redis.GetEndPoints()
             .SelectMany(e => _redis.GetServer(e).Keys(pattern: _prefix + ":*"))

@@ -195,6 +195,12 @@ internal sealed class HostProcess : IDisposable
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
     }
 
+    public async Task KillTaskAsync(string taskType, string taskId)
+    {
+        using var response = await Http.PostAsync($"/tasks/{taskType}/{taskId}/kill", null);
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+    }
+
     public async Task<IReadOnlyList<EventView>> EventsAsync(string taskType, string taskId)
     {
         using var response = await Http.GetAsync($"/tasks/{taskType}/{taskId}/status");

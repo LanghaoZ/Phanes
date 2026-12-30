@@ -61,6 +61,17 @@ public sealed class StatusStoreGuard
     public Task<bool> IsCompletedAsync(string taskType, string taskId, string eventId, CancellationToken ct = default)
         => RunAsync("replay check", () => _store.IsCompletedAsync(taskType, taskId, eventId, ct), ct);
 
+    public Task<ClaimResult> TryClaimAsync(
+        string taskType, string taskId, string eventId, string owner, TimeSpan lease, CancellationToken ct = default)
+        => RunAsync("claim", () => _store.TryClaimAsync(taskType, taskId, eventId, owner, lease, ct), ct);
+
+    public Task ReleaseClaimAsync(string taskType, string taskId, string eventId, string owner, CancellationToken ct = default)
+        => RunAsync("release claim", async () =>
+        {
+            await _store.ReleaseClaimAsync(taskType, taskId, eventId, owner, ct);
+            return true;
+        }, ct);
+
     public Task<long> RecordExecutionAsync(string taskType, string taskId, string eventId, CancellationToken ct = default)
         => RunAsync("count execution", () => _store.RecordExecutionAsync(taskType, taskId, eventId, ct), ct);
 

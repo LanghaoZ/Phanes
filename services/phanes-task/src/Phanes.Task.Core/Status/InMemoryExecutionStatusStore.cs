@@ -9,8 +9,10 @@ using System.Threading.Tasks;
 /// Redis:UseInMemoryStoreForTests). Same semantics as the Redis store; an
 /// integration test holds the two to agreement.
 /// </summary>
-public sealed class InMemoryExecutionStatusStore : IExecutionStatusStore
+public sealed class InMemoryExecutionStatusStore(TimeProvider? clock = null) : IExecutionStatusStore
 {
+    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+    private readonly Dictionary<string, (string Owner, DateTimeOffset Expires)> _leases = new(); // under _gate
     private readonly ConcurrentDictionary<string, EventStatusRecord> _events = new();
     private readonly ConcurrentDictionary<string, long> _executions = new();
     private readonly ConcurrentDictionary<string, byte> _killed = new();
@@ -38,7 +40,49 @@ public sealed class InMemoryExecutionStatusStore : IExecutionStatusStore
                 }
             }
             _events[key] = new EventStatusRecord(eventId, status, error, completionReason, DateTimeOffset.UtcNow);
+            if (status.IsTerminal())
+            {
+                _leases.Remove(key); // a terminal status ends the lease, whoever holds it
+            }
             return Task.FromResult(StatusWriteResult.Applied);
+        }
+    }
+
+    public Task<ClaimResult> TryClaimAsync(
+        string taskType, string taskId, string eventId, string owner, TimeSpan lease, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            var key = Key(taskType, taskId, eventId);
+            _events.TryGetValue(key, out var current);
+            if (current is not null && current.Status.IsTerminal())
+            {
+                return Task.FromResult(ClaimResult.AlreadyTerminal);
+            }
+            var now = _clock.GetUtcNow();
+            if (_leases.TryGetValue(key, out var held) && held.Expires > now && held.Owner != owner)
+            {
+                return Task.FromResult(ClaimResult.HeldByOther);
+            }
+            _leases[key] = (owner, now + lease);
+            if (current is null || current.Status.Rank() < ExecutionStatus.Processing.Rank())
+            {
+                _events[key] = new EventStatusRecord(eventId, ExecutionStatus.Processing, null, null, DateTimeOffset.UtcNow);
+            }
+            return Task.FromResult(ClaimResult.Claimed);
+        }
+    }
+
+    public Task ReleaseClaimAsync(string taskType, string taskId, string eventId, string owner, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            var key = Key(taskType, taskId, eventId);
+            if (_leases.TryGetValue(key, out var held) && held.Owner == owner)
+            {
+                _leases.Remove(key);
+            }
+            return Task.CompletedTask;
         }
     }
 

@@ -28,6 +28,7 @@ internal sealed class ExecutionLog
     public Func<FakeTask, bool> Finished { get; set; } = _ => false;
 
     public IEnumerable<string> EventIds => Executed.Select(e => e.EventId);
+    public bool Executing => Volatile.Read(ref _inFlight) > 0;
 
     internal void Enter() => MaxConcurrency = Math.Max(MaxConcurrency, Interlocked.Increment(ref _inFlight));
     internal void Exit() => Interlocked.Decrement(ref _inFlight);
@@ -79,10 +80,14 @@ internal sealed class FakeTypeRegistry(params string[] taskTypes) : ITaskTypeReg
     public IReadOnlyCollection<TaskTypeDescriptor> All => _types.Values;
 }
 
-/// <summary>Creates one FakeTask per actor; records scopes so disposal is observable.</summary>
+/// <summary>
+/// Creates one task per actor — a FakeTask, or whatever <see cref="NewTask"/>
+/// builds (a real task class) — and records scopes so disposal is observable.
+/// </summary>
 internal sealed class FakeScopeFactory(ExecutionLog log, params string[] knownTypes) : IActorScopeFactory
 {
     public ConcurrentBag<FakeScope> Created { get; } = new();
+    public Func<ITask>? NewTask { get; init; }
 
     public IActorScope Create(string taskType, string taskId)
     {
@@ -90,14 +95,14 @@ internal sealed class FakeScopeFactory(ExecutionLog log, params string[] knownTy
         {
             throw new KeyNotFoundException(taskType);
         }
-        var scope = new FakeScope(new FakeTask(taskType, taskId, log));
+        var scope = new FakeScope(NewTask?.Invoke() ?? new FakeTask(taskType, taskId, log));
         Created.Add(scope);
         return scope;
     }
 
-    internal sealed class FakeScope(FakeTask task) : IActorScope
+    internal sealed class FakeScope(ITask task) : IActorScope
     {
-        public FakeTask FakeTask => task;
+        public FakeTask FakeTask => (FakeTask)task;
         public ITask Task => task;
         public bool Disposed { get; private set; }
         public IExecutionScope BeginExecution() => new Exec();
@@ -117,6 +122,9 @@ internal sealed class FakePublisher : ITaskEventPublisher
     public ConcurrentQueue<TaskEvent> Published { get; } = new();
     public Func<TaskEvent, Exception?>? FailWith { get; set; }
 
+    /// <summary>Called for every published event, e.g. to feed it back into a source like Kafka would.</summary>
+    public Action<TaskEvent>? OnPublished { get; set; }
+
     public Task PublishAsync(TaskEvent evt, CancellationToken ct)
     {
         var failure = FailWith?.Invoke(evt);
@@ -124,8 +132,23 @@ internal sealed class FakePublisher : ITaskEventPublisher
         {
             throw failure;
         }
+        if (Hold is not null)
+        {
+            return Held(evt, ct);
+        }
         Published.Enqueue(evt);
+        OnPublished?.Invoke(evt);
         return Task.CompletedTask;
+    }
+
+    /// <summary>A publish that does not get through until this completes (or the caller gives up).</summary>
+    public Func<TaskEvent, Task>? Hold { get; set; }
+
+    private async Task Held(TaskEvent evt, CancellationToken ct)
+    {
+        await Hold!(evt).WaitAsync(ct);
+        Published.Enqueue(evt);
+        OnPublished?.Invoke(evt);
     }
 }
 
@@ -139,11 +162,15 @@ internal sealed class FakeEventSource : ITaskEventSource
 
     public Action<IReadOnlyList<int>>? OnPartitionsAssigned { get; set; }
     public Action<IReadOnlyList<int>>? OnPartitionsRevoked { get; set; }
+    public Action<IReadOnlyList<int>>? OnPartitionsLost { get; set; }
     public bool Opened { get; private set; }
     public bool Closed { get; private set; }
 
     /// <summary>Next offset to read, per partition, as last stored.</summary>
     public IReadOnlyDictionary<int, long> Positions => _positions;
+
+    /// <summary>Messages pushed so far (= the next offset).</summary>
+    public long Pushed => Interlocked.Read(ref _nextOffset);
 
     public long Push(byte[]? value, int partition = 0)
     {
@@ -222,6 +249,8 @@ internal static class TestUtil
         WatermarkStuckSeconds = 0.05,
         ActorMailboxCapacity = mailbox,
         MaxChainDepth = maxChainDepth,
+        ClaimLeaseSeconds = 30,   // long: no renewal fires unless a test shortens it
+        ClaimRetrySeconds = 0.01,
     };
 
     public static WatermarkManager Watermark(WorkerOptions? worker = null)
@@ -288,6 +317,21 @@ internal sealed class FaultingStatusStore(IExecutionStatusStore inner) : IExecut
         return await inner.IsCompletedAsync(taskType, taskId, eventId, ct);
     }
 
+    public async Task<ClaimResult> TryClaimAsync(
+        string taskType, string taskId, string eventId, string owner, TimeSpan lease, CancellationToken ct = default)
+    {
+        await Task.Yield();
+        Check(nameof(TryClaimAsync), taskId, eventId);
+        return await inner.TryClaimAsync(taskType, taskId, eventId, owner, lease, ct);
+    }
+
+    public async Task ReleaseClaimAsync(string taskType, string taskId, string eventId, string owner, CancellationToken ct = default)
+    {
+        await Task.Yield();
+        Check(nameof(ReleaseClaimAsync), taskId, eventId);
+        await inner.ReleaseClaimAsync(taskType, taskId, eventId, owner, ct);
+    }
+
     public async Task<long> RecordExecutionAsync(string taskType, string taskId, string eventId, CancellationToken ct = default)
     {
         await Task.Yield();
@@ -318,4 +362,12 @@ internal sealed class FakeFatalHandler : IFatalErrorHandler
 {
     public ConcurrentQueue<(string Reason, Exception? Exception)> Failures { get; } = new();
     public void Fail(string reason, Exception? exception = null) => Failures.Enqueue((reason, exception));
+}
+
+/// <summary>A clock tests move by hand, for lease expiry in the in-memory store.</summary>
+internal sealed class ManualClock : TimeProvider
+{
+    private long _ticks = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero).UtcTicks;
+    public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref _ticks), TimeSpan.Zero);
+    public void Advance(TimeSpan by) => Interlocked.Add(ref _ticks, by.Ticks);
 }

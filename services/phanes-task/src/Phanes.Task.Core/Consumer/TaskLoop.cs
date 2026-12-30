@@ -29,6 +29,10 @@ using System.Threading.Tasks;
 /// Offsets are committed by the watermark: only the contiguous prefix of
 /// completed offsets is stored → at-least-once.
 ///
+/// The loop does not look at leases. An event another instance is still
+/// executing has no terminal status, so it is dispatched like any other and
+/// its actor waits on the lease (see TaskActor).
+///
 /// Status store failures: every store call goes through StatusStoreGuard. If
 /// the store stays down the guard stops the host and throws; the loop then
 /// exits WITHOUT releasing the message it was handling. No check is skipped
@@ -41,6 +45,7 @@ public sealed class TaskLoop : BackgroundService
     private readonly ITaskEventSource _source;
     private readonly IActorRegistry _actors;
     private readonly IWatermarkManager _watermark;
+    private readonly PartitionOwnership _ownership;
     private readonly StatusStoreGuard _status;
     private readonly ILogger<TaskLoop> _logger;
     private readonly IOptionsMonitor<TaskOptions> _options;
@@ -52,12 +57,14 @@ public sealed class TaskLoop : BackgroundService
         ITaskEventSource source,
         IActorRegistry actors,
         IWatermarkManager watermark,
+        PartitionOwnership ownership,
         StatusStoreGuard status,
         ILogger<TaskLoop> logger)
     {
         _source = source;
         _actors = actors;
         _watermark = watermark;
+        _ownership = ownership;
         _status = status;
         _logger = logger;
         _options = options;
@@ -79,6 +86,7 @@ public sealed class TaskLoop : BackgroundService
     {
         _source.OnPartitionsAssigned = OnPartitionsAssigned;
         _source.OnPartitionsRevoked = OnPartitionsRevoked;
+        _source.OnPartitionsLost = OnPartitionsLost;
 
         try
         {
@@ -193,7 +201,7 @@ public sealed class TaskLoop : BackgroundService
 
         Await(_status.TrySetAsync(evt.TaskType, evt.TaskId, evt.EventId, ExecutionStatus.Received, ct: ct));
 
-        Dispatch(new TaskEventEnvelope(evt, message.Partition, message.Offset), ct);
+        Dispatch(new TaskEventEnvelope(evt, message.Partition, message.Offset, _ownership.Epoch(message.Partition)), ct);
     }
 
     private void HandleKill(TaskEvent kill)
@@ -299,14 +307,26 @@ public sealed class TaskLoop : BackgroundService
         ForgetPartitions(partitions);
     }
 
+    private void OnPartitionsLost(IReadOnlyList<int> partitions)
+    {
+        // Already gone, possibly to another owner: commit nothing for them.
+        _logger.LogWarning("Partitions lost: [{Partitions}]", string.Join(",", partitions));
+        ForgetPartitions(partitions);
+    }
+
     /// <summary>
     /// Partition state must not survive losing (or regaining) ownership:
-    /// another consumer may have advanced it in between.
+    /// another consumer may have advanced it in between. The epoch bump tells
+    /// the actors: events of these partitions that they hold but have not
+    /// started are no longer theirs (discarded — no status write, no release;
+    /// the new owner reads them from Kafka), and reports for the ones still
+    /// running must not reach the watermark.
     /// </summary>
     private void ForgetPartitions(IReadOnlyList<int> partitions)
     {
         foreach (var partition in partitions)
         {
+            _ownership.Changed(partition);
             _initializedPartitions.Remove(partition);
             _watermark.ForgetPartition(partition);
         }

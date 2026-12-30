@@ -18,14 +18,37 @@ using System.Threading.Tasks;
 /// runs on the thread pool. The two meet only at <see cref="_gate"/>, which
 /// makes "accept an event" and "retire" mutually exclusive.
 ///
-/// Per-event flow (mirrors the production reference):
-///   Processing (CAS; already terminal → skip duplicate)
+/// Per-event flow:
+///   still our partition? (no → discard: no status write, no release)
+///   → claim: Processing + lease, one atomic step
+///       already terminal        → release, nothing to execute
+///       held by another instance→ mark in flight, ask again until it is
+///                                 terminal (release) or the lease is free (execute)
 ///   → in-flight registered with the watermark
-///   → ExecuteAsync inside an execution scope
-///   → on success: publish follow-ups FIRST, then terminal status
+///   → ExecuteAsync inside an execution scope, lease renewed meanwhile
+///   → on success: publish follow-ups FIRST, then terminal status (ends the lease)
 ///   → release the offset (completion notification)
 /// Shutdown mid-execution leaves the event non-terminal and unreleased so
-/// Kafka redelivers it; a kill records Killed and releases.
+/// Kafka redelivers it, and drops the lease so whoever gets it next need not
+/// wait; a kill records Killed and releases.
+///
+/// The lease is what stops two instances from both executing an event when
+/// its partition moves mid-execution: the old owner keeps running and
+/// renewing, the new owner's actor waits here. A lease nobody renews (owner
+/// died) expires, and the waiting actor executes.
+///
+/// The lease also carries an end state back to an execution that cannot see
+/// it otherwise. A kill during a hand-over reaches the partition's new owner,
+/// which records Killed; the old owner no longer reads that partition. Its
+/// next renewal is answered "already has an end state", and the execution is
+/// cancelled: no status write (the first end state has won), no follow-ups,
+/// and a completion report only if the partition is still this instance's.
+///
+/// Partition ownership: each envelope carries the partition's epoch at
+/// dispatch. Once that epoch is stale the partition has changed hands since:
+/// events not yet started are discarded, and for the one already running no
+/// in-flight or completion report is sent — the partition's current owner
+/// turns the terminal status into watermark progress.
 ///
 /// An offset is released only AFTER its terminal status is in the store. If
 /// the store stays down (StatusStoreUnavailableException from the guard, which
@@ -47,6 +70,10 @@ public sealed class TaskActor : ITaskActor
 
     private readonly object _gate = new();
     private readonly CancellationTokenSource _kill = new();
+    private bool _terminalWritten; // for the event in hand; run-loop thread only
+    // Set BEFORE this actor starts writing the end state of the event in hand,
+    // so the lease renewal can tell its own end state from somebody else's.
+    private volatile bool _writingEndState;
     private bool _running = true;
     private volatile bool _completed;
 
@@ -198,15 +225,190 @@ public sealed class TaskActor : ITaskActor
             ["Offset"] = envelope.Offset,
         });
 
-        var claim = await _services.Status.TrySetAsync(TaskType, TaskId, evt.EventId, ExecutionStatus.Processing, ct: ct);
-        if (claim == StatusWriteResult.AlreadyTerminal)
+        if (!await ClaimAsync(envelope, ct))
         {
-            _logger.LogInformation("Event already terminal; skipping duplicate delivery.");
-            Release(envelope);
-            return;
+            return; // finished elsewhere (released), or no longer this instance's (discarded)
         }
 
-        _services.Watermark.NotifyInFlight(envelope.Partition, envelope.Offset);
+        // This instance holds the lease from here until the terminal status
+        // is written, or until it gives the event up.
+        _terminalWritten = false;
+        _writingEndState = false;
+        // Cancelled by the renewal when the event got its end state elsewhere.
+        using var superseded = new CancellationTokenSource();
+        using var execution = CancellationTokenSource.CreateLinkedTokenSource(ct, superseded.Token);
+        using var stopRenewal = new CancellationTokenSource();
+        var renewal = RenewLeaseAsync(evt, superseded, stopRenewal.Token);
+        try
+        {
+            await ExecuteClaimedAsync(envelope, execution.Token, superseded.Token);
+        }
+        finally
+        {
+            // Renewal first: a renewal after the release would take the lease back.
+            stopRenewal.Cancel();
+            await renewal;
+            if (!_terminalWritten)
+            {
+                // Shutdown (or a failure) ended the execution without an end
+                // state: the event will be redelivered, and its next owner
+                // must not have to wait for a lease nobody is using. (After an
+                // end state written elsewhere there is no lease left to drop;
+                // the call removes only this instance's own.)
+                await DropLeaseAsync(evt);
+            }
+        }
+    }
+
+    private string Owner => _services.Instance.Id;
+    private TimeSpan Lease => TimeSpan.FromSeconds(Math.Max(0.1, _services.Worker.ClaimLeaseSeconds));
+    private TimeSpan ClaimRetry => TimeSpan.FromSeconds(Math.Max(0.01, _services.Worker.ClaimRetrySeconds));
+
+    /// <summary>
+    /// True: this instance holds the lease — execute. False: nothing to do
+    /// here, and the envelope has been dealt with (released because the event
+    /// already has an end state, or discarded because the partition moved).
+    /// </summary>
+    private async global::System.Threading.Tasks.Task<bool> ClaimAsync(TaskEventEnvelope envelope, CancellationToken ct)
+    {
+        var evt = envelope.Event;
+        var waiting = false;
+        try
+        {
+            while (true)
+            {
+                if (!_services.Ownership.IsCurrent(envelope))
+                {
+                    // Not started and the partition has changed hands: its
+                    // owner reads the event from Kafka. No status write, no
+                    // release.
+                    _logger.LogInformation("Partition no longer owned; unstarted event discarded. waited={Waited}", waiting);
+                    return false;
+                }
+
+                switch (await _services.Status.TryClaimAsync(TaskType, TaskId, evt.EventId, Owner, Lease, ct))
+                {
+                    case ClaimResult.AlreadyTerminal:
+                        _logger.LogInformation(
+                            waiting ? "Event finished by the instance that was executing it; releasing without executing."
+                                    : "Event already terminal; skipping duplicate delivery.");
+                        Release(envelope);
+                        return false;
+
+                    case ClaimResult.Claimed:
+                        if (waiting)
+                        {
+                            _logger.LogWarning("Lease of the other instance is gone without an end state; executing the event here.");
+                        }
+                        MarkInFlight(envelope);
+                        return true;
+
+                    default: // HeldByOther
+                        if (!waiting)
+                        {
+                            waiting = true;
+                            // In flight here although it runs elsewhere: this
+                            // instance owns the gap, so it is not reported stuck.
+                            MarkInFlight(envelope);
+                            _logger.LogInformation(
+                                "Event is being executed by another instance; waiting for its end state or for its lease to expire.");
+                        }
+                        await global::System.Threading.Tasks.Task.Delay(ClaimRetry, ct);
+                        break;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested && _kill.IsCancellationRequested)
+        {
+            // Killed before this instance started it (typically while waiting).
+            await WriteTerminalAsync(evt, ExecutionStatus.Killed, "task killed before execution");
+            Release(envelope);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Keeps the lease alive while the event is in hand. Renewing is the same
+    /// atomic step as claiming, so its answer also says what became of the
+    /// event meanwhile:
+    ///   end state written by somebody else → the execution here is cancelled
+    ///     (<paramref name="superseded"/>). This is how a kill handled by the
+    ///     partition's new owner reaches the old owner, at most one renewal
+    ///     interval later.
+    ///   lease held by another instance (this process was frozen for longer
+    ///     than the lease) → it only says so: the execution carries on and the
+    ///     first end state wins — the at-least-once case a lease cannot close.
+    /// </summary>
+    private async global::System.Threading.Tasks.Task RenewLeaseAsync(
+        TaskEvent evt, CancellationTokenSource superseded, CancellationToken stop)
+    {
+        try
+        {
+            while (true)
+            {
+                await global::System.Threading.Tasks.Task.Delay(Lease / 3, stop);
+                var renewed = await _services.Status.TryClaimAsync(TaskType, TaskId, evt.EventId, Owner, Lease, stop);
+                if (renewed == ClaimResult.HeldByOther)
+                {
+                    _logger.LogWarning(
+                        "Lease lost to another instance; the execution continues here too, the first end state wins. event_id={EventId}",
+                        evt.EventId);
+                    return;
+                }
+                if (renewed == ClaimResult.AlreadyTerminal)
+                {
+                    if (_writingEndState)
+                    {
+                        // This actor's own end state: the renewal raced the
+                        // end of the execution. Nothing to cancel.
+                        return;
+                    }
+                    _logger.LogInformation(
+                        "Event was given its end state elsewhere while it was executing here; cancelling the execution. event_id={EventId}",
+                        evt.EventId);
+                    superseded.Cancel();
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            // the event is no longer in hand
+        }
+        catch (StatusStoreUnavailableException)
+        {
+            // The guard has stopped the host; shutdown cancels the execution.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Lease renewal stopped unexpectedly. event_id={EventId}", evt.EventId);
+        }
+    }
+
+    private async global::System.Threading.Tasks.Task DropLeaseAsync(TaskEvent evt)
+    {
+        if (_services.Status.IsTripped)
+        {
+            return; // store is down: the lease expires on its own
+        }
+        try
+        {
+            await _services.Status.ReleaseClaimAsync(TaskType, TaskId, evt.EventId, Owner, CancellationToken.None);
+        }
+        catch (StatusStoreUnavailableException ex)
+        {
+            // Nothing moved forward: the event is unreleased either way, and
+            // the lease now simply runs out.
+            _logger.LogWarning(ex, "Could not drop the lease; it will expire on its own. event_id={EventId}", evt.EventId);
+        }
+    }
+
+    /// <param name="ct">Shutdown, kill, or <paramref name="superseded"/>.</param>
+    /// <param name="superseded">The event got its end state elsewhere: stop, and write nothing.</param>
+    private async global::System.Threading.Tasks.Task ExecuteClaimedAsync(
+        TaskEventEnvelope envelope, CancellationToken ct, CancellationToken superseded)
+    {
+        var evt = envelope.Event;
 
         using var activity = Tracing.StartActivity("task.execute");
         activity?.SetTag("phanes.task_type", TaskType);
@@ -236,9 +438,16 @@ public sealed class TaskActor : ITaskActor
             {
                 await WriteTerminalAsync(evt, ExecutionStatus.Killed, "killed during execution");
                 Release(envelope);
+                throw;
             }
-            // Shutdown: leave non-terminal and unreleased → Kafka redelivers.
-            throw;
+            if (!superseded.IsCancellationRequested)
+            {
+                // Shutdown: leave non-terminal and unreleased → Kafka redelivers.
+                throw;
+            }
+            // Interrupted like a killed run, so not counted as an execution.
+            Superseded(envelope);
+            return;
         }
         catch (Exception ex)
         {
@@ -248,6 +457,13 @@ public sealed class TaskActor : ITaskActor
         // The task code ran to an outcome: count it before anything else, so a
         // second execution of the same event is visible in its status record.
         await _services.Status.RecordExecutionAsync(TaskType, TaskId, evt.EventId, CancellationToken.None);
+
+        if (superseded.IsCancellationRequested)
+        {
+            // The task code did not stop when cancelled; its outcome is void.
+            Superseded(envelope);
+            return;
+        }
 
         if (thrown is not null || result is null)
         {
@@ -272,6 +488,11 @@ public sealed class TaskActor : ITaskActor
         // Follow-ups BEFORE the terminal status and offset release: the
         // continuation must be durable before the source is marked done.
         var handoff = await PublishFollowUpsAsync(evt, result, ct);
+        if (superseded.IsCancellationRequested)
+        {
+            Superseded(envelope);
+            return;
+        }
         switch (handoff)
         {
             case Handoff.LostToShutdown:
@@ -287,6 +508,19 @@ public sealed class TaskActor : ITaskActor
 
         await WriteTerminalAsync(evt, ExecutionStatus.Completed, null,
             string.IsNullOrEmpty(result.CompletionReason) ? null : result.CompletionReason);
+        Release(envelope);
+    }
+
+    /// <summary>
+    /// The event in hand has an end state this actor did not write. Nothing
+    /// more is written for it here. The offset is reported complete under the
+    /// usual rule: only while the partition is still this instance's — which
+    /// it is not for the old owner in a hand-over, and is for an instance that
+    /// took the event over from an owner that then finished it after all.
+    /// </summary>
+    private void Superseded(TaskEventEnvelope envelope)
+    {
+        _logger.LogDebug("Execution ended without an outcome here: the event already has its end state.");
         Release(envelope);
     }
 
@@ -306,9 +540,10 @@ public sealed class TaskActor : ITaskActor
         }
 
         var outcome = Handoff.Ok;
-        foreach (var next in result.NextEvents)
+        for (var position = 0; position < result.NextEvents.Count; position++)
         {
-            var child = BuildChild(source, next);
+            var next = result.NextEvents[position];
+            var child = BuildChild(source, next, position);
             if (child.ChainDepth > _services.Worker.MaxChainDepth)
             {
                 _logger.LogError(
@@ -342,14 +577,16 @@ public sealed class TaskActor : ITaskActor
         return outcome;
     }
 
-    private TaskEvent BuildChild(TaskEvent source, NextEvent next)
+    private TaskEvent BuildChild(TaskEvent source, NextEvent next, int position)
     {
         var selfChain = next.TaskId == TaskId && next.TaskType == TaskType;
         var child = new TaskEvent
         {
             TaskType = next.TaskType,
             TaskId = next.TaskId,
-            EventId = string.IsNullOrEmpty(next.EventId) ? Guid.NewGuid().ToString("N") : next.EventId,
+            // Deterministic when the task did not name one: a repeated
+            // execution of `source` must emit the same id (see FollowUpId).
+            EventId = string.IsNullOrEmpty(next.EventId) ? FollowUpId.Derive(source, position) : next.EventId,
             Content = next.Content,
             Kind = TaskEventKind.Work,
             ProducerTaskId = TaskId,
@@ -394,11 +631,39 @@ public sealed class TaskActor : ITaskActor
             status = ExecutionStatus.Killed;
             error = "task killed";
         }
+        _writingEndState = true;
         await _services.Status.TrySetAsync(TaskType, TaskId, evt.EventId, status, error, reason, CancellationToken.None);
+        _terminalWritten = true; // a terminal status ends the lease
     }
 
+    private void MarkInFlight(TaskEventEnvelope envelope)
+    {
+        if (_services.Ownership.IsCurrent(envelope))
+        {
+            _services.Watermark.NotifyInFlight(envelope.Partition, envelope.Offset);
+        }
+    }
+
+    /// <summary>
+    /// Report the offset complete — unless the partition has changed hands
+    /// since the event was read. Then the report is not this instance's to
+    /// make: the current owner (another instance, or this one under a new
+    /// assignment) reads the event again, finds the terminal status and
+    /// releases it there.
+    /// </summary>
     private void Release(TaskEventEnvelope envelope)
-        => _services.Watermark.NotifyCompletion(envelope.Partition, envelope.Offset);
+    {
+        if (_services.Ownership.IsCurrent(envelope))
+        {
+            _services.Watermark.NotifyCompletion(envelope.Partition, envelope.Offset);
+        }
+        else
+        {
+            _logger.LogInformation(
+                "Partition moved while the event was in hand; completion left to its current owner. partition={Partition} offset={Offset}",
+                envelope.Partition, envelope.Offset);
+        }
+    }
 
     // ------------------------------------------------------------ retirement
 
@@ -421,7 +686,7 @@ public sealed class TaskActor : ITaskActor
     /// <summary>
     /// Unconditional retirement. Killed: buffered events are recorded Killed
     /// and released. Shutdown/fault: they stay unreleased so Kafka redelivers
-    /// them (Phase 1: once the watermark commits only completed offsets).
+    /// them.
     /// </summary>
     private async global::System.Threading.Tasks.Task RetireAsync(bool killed)
     {
@@ -436,9 +701,9 @@ public sealed class TaskActor : ITaskActor
         while (_mailbox.Reader.TryRead(out var envelope))
         {
             abandoned++;
-            if (!killed)
+            if (!killed || !_services.Ownership.IsCurrent(envelope))
             {
-                continue;
+                continue; // not this instance's any more: its owner sees the kill marker
             }
             try
             {
